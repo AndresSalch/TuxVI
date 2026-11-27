@@ -56,10 +56,12 @@ pub use windows::{
 };
 
 #[cfg(not(windows))]
-pub mod crash_linux;
+mod linux;
+#[cfg(not(windows))]
+pub mod linux_exec;
 
 #[cfg(not(windows))]
-pub use crash_linux::{locate, log_crash, log_crashes_to, report_crashes, save_on_crash};
+pub use linux_exec::{load_title_dll, load_title_dlls};
 
 /// `DLL_PROCESS_ATTACH`, for TLS callbacks.
 pub const DLL_PROCESS_ATTACH: u32 = 1;
