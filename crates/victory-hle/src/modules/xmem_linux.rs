@@ -91,7 +91,7 @@ pub extern "win64" fn XMemAllocatePhysicalPages(_flags: u64, count: *mut usize, 
             unsafe { pages.add(n - 1).write(free_page); }
         } else {
             let new_end = state.next_page;
-            unsafe { ftruncate(fd, (new_end * PAGE) as off_t) };
+            unsafe { ftruncate(*fd, (new_end * PAGE) as off_t) };
             unsafe { pages.add(n - 1).write(page); }
         }
         n -= 1;
@@ -114,7 +114,7 @@ pub extern "win64" fn XMemMapPhysicalPages(address: *mut c_void, n: usize, pages
         let fd = MEMFD.get_or_init(|| unsafe { memfd_create(b"victory-xmem\0".as_ptr() as *const i8, libc::MFD_CLOEXEC) });
         for i in 0..n {
             let page = unsafe { *pages.add(i) };
-            let addr = unsafe { mmap((address as usize + i * PAGE) as *mut c_void, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, (page * PAGE) as off_t) };
+            let addr = unsafe { mmap((address as usize + i * PAGE) as *mut c_void, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, *fd, (page * PAGE) as off_t) };
             if addr.is_null() {
                 return null_mut();
             }
