@@ -83,7 +83,7 @@ pub extern "win64" fn XMemFreeDefault(address: *mut c_void, attributes: u64) -> 
 pub extern "win64" fn XMemAllocatePhysicalPages(_flags: u64, count: *mut usize, pages: *mut usize) -> i32 {
     let mut state = XMEM_STATE.lock().unwrap();
     let fd = MEMFD.get_or_init(|| unsafe { memfd_create(b"victory-xmem\0".as_ptr() as *const i8, libc::MFD_CLOEXEC) });
-    let mut n = *count;
+    let mut n = unsafe { *count };
     while n > 0 {
         let page = state.next_page;
         state.next_page += 1;
@@ -96,7 +96,7 @@ pub extern "win64" fn XMemAllocatePhysicalPages(_flags: u64, count: *mut usize, 
         }
         n -= 1;
     }
-    *count = n;
+    unsafe { *count = n; }
     1
 }
 
