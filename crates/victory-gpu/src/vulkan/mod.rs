@@ -134,6 +134,8 @@ pub(crate) fn context() -> Result<&'static VulkanContext> {
     Ok(VK.get().unwrap())
 }
 
+pub(crate) mod memory;
+
 #[cfg(test)]
 mod tests {
     use super::*;
