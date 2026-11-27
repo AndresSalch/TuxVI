@@ -3,51 +3,50 @@ use std::ffi::c_void;
 use std::fs::File;
 use std::io::Write;
 use std::os::unix::io::AsRawFd;
+use std::os::fd::RawFd;
 use std::sync::{OnceLock, Mutex};
 use std::ptr::null_mut;
 use std::mem::size_of;
 
 use libc::{memfd_create, ftruncate, mmap, munmap, MAP_PRIVATE, MAP_ANONYMOUS, MAP_FIXED, PROT_NONE, PROT_READ, PROT_WRITE, MAP_SHARED, off_t};
-use victory_gpu::device;
-use victory_gpu::object::{HRESULT, Iid, Object};
-use victory_gpu::resource::use_allocator;
-use victory_gpu::resource::use_page_mapper;
-use victory_gpu::resource::use_many_page_mapper;
-use victory_gpu::pipeline::known::flush_on_gpu_failure;
-use victory_gpu::title_memory_freed;
-use victory_loader::log_crash;
-use victory_pe::ImportSymbol;
+use crate::{HleExport, HleModule};
 
 const PAGE: usize = 65536;
 
 struct XMemState {
     next_page: usize,
     free_pages: Vec<usize>,
-    allocs: HashMap<usize, usize>,
+    allocs: Vec<(usize, usize)>,
 }
 
 static MEMFD: OnceLock<RawFd> = OnceLock::new();
 static XMEM_STATE: Mutex<XMemState> = Mutex::new(XMemState {
     next_page: 0,
     free_pages: Vec::new(),
-    allocs: HashMap::new(),
+    allocs: Vec::new(),
 });
 
 pub extern "win64" fn XMemVirtualAlloc(base: *mut c_void, size: usize, kind: u32, _flags: u64, protect: u32) -> *mut c_void {
     let size = size.next_multiple_of(PAGE);
     let mut state = XMEM_STATE.lock().unwrap();
     let fd = MEMFD.get_or_init(|| unsafe { memfd_create(b"victory-xmem\0".as_ptr() as *const i8, libc::MFD_CLOEXEC) });
+    let prot: i32 = match protect {
+        0x01 => libc::PROT_NONE,
+        0x20 => libc::PROT_READ | libc::PROT_EXEC,
+        0x40 => libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+        _ => libc::PROT_READ | libc::PROT_WRITE,
+    };
     let addr = if base.is_null() {
-        unsafe { mmap(null_mut(), size, protect, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) }
+        unsafe { mmap(null_mut(), size, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) }
     } else if kind & 0x1000 != 0 {
-        unsafe { mmap(base, size, protect, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) }
+        unsafe { mmap(base, size, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) }
     } else {
         null_mut()
     };
     if addr.is_null() {
         return null_mut();
     }
-    state.allocs.insert(addr as usize, size);
+    state.allocs.push((addr as usize, size));
     addr
 }
 
@@ -59,7 +58,7 @@ pub extern "win64" fn title_virtual_free(address: *mut c_void, size: usize, kind
     let len = if size != 0 {
         size
     } else {
-        state.allocs.remove(&address as usize).unwrap_or(0)
+        state.allocs.iter().find(|&&(a, _)| a == address as usize).map_or(0, |(_, l)| *l)
     };
     if (kind & 0x8000) != 0 {
         title_memory_freed(address as usize, len);
@@ -69,7 +68,7 @@ pub extern "win64" fn title_virtual_free(address: *mut c_void, size: usize, kind
 }
 
 pub extern "win64" fn XMemAlloc(size: usize, _attributes: u64) -> *mut c_void {
-    XMemVirtualAlloc(null_mut(), size, 0, 0, PROT_READ | PROT_WRITE)
+    XMemVirtualAlloc(null_mut(), size, 0, 0, 0x04)
 }
 
 pub extern "win64" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
@@ -92,11 +91,11 @@ pub extern "win64" fn XMemAllocatePhysicalPages(_flags: u64, count: *mut usize, 
         let page = state.next_page;
         state.next_page += 1;
         if let Some(free_page) = state.free_pages.pop() {
-            pages.write(free_page as u64).unwrap();
+            unsafe { pages.add(i).write(free_page); }
         } else {
             let new_end = state.next_page;
             unsafe { ftruncate(fd, (new_end * PAGE) as off_t) };
-            pages.write(page as u64).unwrap();
+            unsafe { pages.add(i).write(page); }
         }
         n -= 1;
     }
@@ -108,7 +107,7 @@ pub extern "win64" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> i3
     let mut state = XMEM_STATE.lock().unwrap();
     for i in 0..n {
         let page = unsafe { *pages.add(i) };
-        state.free_pages.push(page as usize);
+        state.free_pages.push(page);
     }
     1
 }
