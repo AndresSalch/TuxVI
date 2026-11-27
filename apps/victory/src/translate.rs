@@ -22,12 +22,12 @@ mod host {
         pub fn new(_debug: bool) -> Result<Self, &'static str> { Ok(Self) }
         pub fn adapter_name(&self) -> Option<&'static str> { Some("Linux Vulkan/NVIDIA (Wave32)") }
         pub fn translation_caps(&self) -> Option<(u32, bool)> { Some((32, false)) }
-        pub fn pipeline(&self, _vs: &HostShader, _ps: &HostShader) -> Result<(), &'static str> { Err("D3D12 host pipeline check unavailable on Linux") }
-        pub fn compute_pipeline(&self, _cs: &HostShader) -> Result<(), &'static str> { Err("D3D12 host pipeline check unavailable on Linux") }
-        pub fn mesh_pipeline(&self, _ms: &HostShader, _ps: &HostShader) -> Result<(), &'static str> { Err("D3D12 host pipeline check unavailable on Linux") }
+        pub fn pipeline(&self, _vs: &HostShader, _ps: &HostShader) -> Result<(), String> { Err("D3D12 host pipeline check unavailable on Linux".into()) }
+        pub fn compute_pipeline(&self, _cs: &HostShader) -> Result<(), String> { Err("D3D12 host pipeline check unavailable on Linux".into()) }
+        pub fn mesh_pipeline(&self, _ms: &HostShader, _ps: &HostShader) -> Result<(), String> { Err("D3D12 host pipeline check unavailable on Linux".into()) }
     }
     pub fn stub_ps() -> HostShader { unreachable!() }
-    pub fn stub_vs(_ps: &HostShader) -> Result<HostShader, &'static str> { Err("D3D12 host pipeline check unavailable on Linux") }
+    pub fn stub_vs(_ps: &HostShader) -> Result<HostShader, String> { Err("D3D12 host pipeline check unavailable on Linux".into()) }
 }
 #[cfg(not(windows))]
 use host::Host;
