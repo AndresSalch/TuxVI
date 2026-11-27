@@ -39,18 +39,9 @@ mod stacks;
 #[cfg(windows)]
 mod threads;
 #[cfg(windows)]
-mod thunks;
+pub mod thunks;
 #[cfg(windows)]
-pub mod tls;
-#[cfg(windows)]
-pub mod write_sites;
-#[cfg(windows)]
-mod windows;
-
-#[cfg(windows)]
-pub use crash::{
-    locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
-};
+pub use thunks::{UnimplementedPolicy, unimplemented_call_count};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use crash::save_on_crash;
 pub use prepare::{PrepareError, PreparedImage, prepare};
@@ -61,8 +52,6 @@ pub use stacks::{dump_stacks, dump_stacks_on_schedule};
 pub use profile::profile_on_schedule;
 #[cfg(windows)]
 pub use threads::{disable_thread_calls, set_before_thread_shutdown};
-#[cfg(windows)]
-pub use thunks::{UnimplementedPolicy, unimplemented_call_count};
 #[cfg(windows)]
 pub use windows::{
     BindReport, LoadedImage, MissingImport, WithTitleDlls, load, load_title_dll, load_title_dlls,
