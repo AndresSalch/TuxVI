@@ -51,13 +51,15 @@ impl VulkanContext {
         if self.has_external_host_memory && (host_ptr as usize).is_multiple_of(4096) && size.is_multiple_of(4096) {
             let ext_mem = ash::ext::external_memory_host::Device::new(&self.instance, &self.device);
             // SAFETY: querying host pointer memory properties on page-aligned pointer.
-            let host_props = unsafe {
+            let mut hp = vk::MemoryHostPointerPropertiesEXT::default();
+            let ok = unsafe {
                 ext_mem.get_memory_host_pointer_properties(
                     vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT,
                     host_ptr,
+                    &mut hp,
                 )
             };
-            if let Ok(hp) = host_props {
+            if ok.is_ok() {
                 if let Some(mem_type) = self.find_memory_type(
                     reqs.memory_type_bits & hp.memory_type_bits,
                     vk::MemoryPropertyFlags::HOST_VISIBLE,
