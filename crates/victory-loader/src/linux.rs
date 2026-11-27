@@ -382,7 +382,7 @@ impl LoadedImage {
                 unsafe { dll.attach() }.with_context(|| format!("attaching {name}"))?;
             }
             unsafe { self.run_tls_callbacks(crate::DLL_PROCESS_ATTACH) };
-            let entry: unsafe extern "win64" fn(*mut c_void) -> u32 = std::mem::transmute(self.base + self.info.entry_rva as usize);
+            let entry: unsafe extern "win64" fn(*mut c_void) -> u32 = unsafe { std::mem::transmute(self.base + self.info.entry_rva as usize) };
             Ok(unsafe { entry(std::ptr::null_mut()) })
         }).context("spawning title main thread")?;
         Ok(handle)
