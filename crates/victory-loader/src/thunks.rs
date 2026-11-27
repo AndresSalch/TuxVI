@@ -24,11 +24,9 @@ use windows_sys::Win32::System::Memory::{
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 <<<<<<< SEARCH
-            // SAFETY: plain Win32 calls without preconditions.
+            // SAFETY: raise SIGTRAP before aborting so debuggers catch it on Linux.
             unsafe {
-                if IsDebuggerPresent() != 0 {
-                    DebugBreak();
-                }
+                libc::raise(libc::SIGTRAP);
             }
             std::process::abort();
 =======
