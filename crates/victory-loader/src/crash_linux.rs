@@ -49,12 +49,12 @@ pub fn locate(address: usize) -> String {
 pub fn report_crashes() {
     unsafe extern "C" fn crash_handler(signum: c_int, info: *mut siginfo_t, context: *mut ucontext_t) {
         let address = if signum == libc::SIGSEGV {
-            (*info).si_addr() as usize
+            unsafe { (*info).si_addr() as usize }
         } else {
-            (*context).uc_mcontext.gregs[libc::REG_RIP as usize] as usize
+            unsafe { (*context).uc_mcontext.gregs[libc::REG_RIP as usize] as usize }
         };
-        let rip = (*context).uc_mcontext.gregs[libc::REG_RIP as usize] as usize;
-        let rsp = (*context).uc_mcontext.gregs[libc::REG_RSP as usize] as usize;
+        let rip = unsafe { (*context).uc_mcontext.gregs[libc::REG_RIP as usize] as usize };
+        let rsp = unsafe { (*context).uc_mcontext.gregs[libc::REG_RSP as usize] as usize };
 
         let mut log = String::new();
         log.push_str(&format!("Crash signal: {}\n", signum));
@@ -67,11 +67,11 @@ pub fn report_crashes() {
     }
 
     let mut sa: libc::sigaction = std::mem::zeroed();
-    libc::sigemptyset(&mut sa.sa_mask);
-    sa.sa_sigaction = crash_handler as *const () as usize;
-    sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
-
     unsafe {
+        sigemptyset(&mut sa.sa_mask);
+        sa.sa_sigaction = crash_handler as *const () as usize;
+        sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+
         sigaction(libc::SIGSEGV, &sa, null_mut());
         sigaction(libc::SIGILL, &sa, null_mut());
         sigaction(libc::SIGTRAP, &sa, null_mut());

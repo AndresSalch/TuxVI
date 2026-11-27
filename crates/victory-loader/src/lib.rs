@@ -29,7 +29,7 @@ pub mod crash;
 pub mod descriptor_sites;
 pub mod frame_rate;
 pub mod prepare;
-pub(crate) mod publish;
+pub mod publish;
 pub mod resolution;
 pub mod resolve;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -38,7 +38,6 @@ mod profile;
 mod stacks;
 #[cfg(windows)]
 mod threads;
-#[cfg(windows)]
 pub mod thunks;
 pub use thunks::{UnimplementedPolicy, unimplemented_call_count};
 #[cfg(all(windows, feature = "diagnostics"))]
