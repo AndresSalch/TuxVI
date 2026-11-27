@@ -97,7 +97,7 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     if delta != 0 {
         for sec in &prepared.info.sections {
             let start = sec.rva as usize;
-            let end = (start + sec.size) as usize;
+            let end = (start + sec.file_size as usize).min(prepared.bytes.len());
             for page in (start..end).step_by(4096) {
                 let page_start = page & !4095;
                 let page_end = (page + 4096).min(end);
@@ -127,7 +127,7 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         }
         let page_size = 4096;
         let page_start = (base + sec.rva as usize) & !(page_size - 1);
-        let page_end = ((base + sec.rva as usize + sec.size) + page_size - 1) & !(page_size - 1);
+        let page_end = ((base + sec.rva as usize + sec.virtual_size.max(sec.file_size) as usize) + page_size - 1) & !(page_size - 1);
         for page in (page_start..page_end).step_by(page_size) {
             unsafe {
                 mprotect(page as *mut c_void, page_size, prot);
@@ -240,7 +240,7 @@ impl LoadedImage {
     pub fn export_symbol(&self, symbol: &ImportSymbol) -> Option<usize> {
         match symbol {
             ImportSymbol::Name { name, .. } => self.export(name),
-            ImportSymbol::Ordinal(o) => self.info.exports.iter().find(|exp| exp.ordinal == Some(*o)).map(|exp| self.base + exp.rva.unwrap() as usize),
+            ImportSymbol::Ordinal(o) => self.info.exports.iter().find(|exp| exp.ordinal == *o).map(|exp| self.base + exp.rva.unwrap() as usize),
         }
     }
 
@@ -305,11 +305,10 @@ impl LoadedImage {
     fn write_slots(&self, slots: &[(u32, usize)]) -> Result<()> {
         for &(rva, address) in slots {
             let slot = (self.base + rva as usize) as *mut u64;
-            let mut old = 0;
             unsafe {
-                mprotect(slot as *mut c_void, 4096, PROT_READ | PROT_WRITE, &mut old);
+                mprotect(slot as *mut c_void, 4096, PROT_READ | PROT_WRITE);
                 slot.write_volatile(address as u64);
-                mprotect(slot as *mut c_void, 4096, old, &mut old);
+                mprotect(slot as *mut c_void, 4096, PROT_READ);
             }
         }
         Ok(())
@@ -379,11 +378,13 @@ impl LoadedImage {
         dlls: Vec<(String, LoadedImage)>,
     ) -> Result<std::thread::JoinHandle<Result<u32>>> {
         for (name, dll) in dlls {
-            unsafe { dll.attach() }?;
+            unsafe { dll.attach() }.with_context(|| format!("attaching {name}"))?;
         }
-        unsafe { self.run_tls_callbacks(crate::DLL_PROCESS_ATTACH) }?;
+        unsafe { self.run_tls_callbacks(crate::DLL_PROCESS_ATTACH) };
         let entry: unsafe extern "win64" fn(*mut c_void) -> u32 = std::mem::transmute(self.base + self.info.entry_rva as usize);
-        Ok(unsafe { entry(std::ptr::null_mut()) })
+        Ok(std::thread::Builder::new().name("title-main".into()).stack_size(self.info.stack_reserve.max(1 << 20) as usize).spawn(move || {
+            Ok(unsafe { entry(std::ptr::null_mut()) })
+        }).context("spawning title main thread"))
     }
 
     /// Unmaps the image.
