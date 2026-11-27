@@ -59,8 +59,6 @@ pub use windows::{
 pub mod linux;
 #[cfg(not(windows))]
 pub mod crash_linux;
-#[cfg(not(windows))]
-pub mod linux;
 
 #[cfg(not(windows))]
 pub use crash_linux::{locate, log_crash, log_crashes_to, note_title_output, report_crashes, save_on_crash};
