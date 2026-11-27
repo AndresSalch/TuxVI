@@ -376,15 +376,16 @@ impl LoadedImage {
     pub unsafe fn spawn_main(
         self: Arc<Self>,
         dlls: Vec<(String, LoadedImage)>,
-    ) -> Result<std::thread::JoinHandle<i32>> {
-        for (name, dll) in dlls {
-            unsafe { dll.attach() }.with_context(|| format!("attaching {name}"))?;
-        }
-        unsafe { self.run_tls_callbacks(crate::DLL_PROCESS_ATTACH) };
-        let entry: unsafe extern "win64" fn(*mut c_void) -> u32 = std::mem::transmute(self.base + self.info.entry_rva as usize);
-        std::thread::Builder::new().name("title-main".into()).stack_size(self.info.stack_reserve.max(1 << 20) as usize).spawn(move || {
-            entry(std::ptr::null_mut())
-        }).context("spawning title main thread")
+    ) -> Result<std::thread::JoinHandle<Result<u32>>> {
+        let mut handle = std::thread::Builder::new().name("title-main".into()).stack_size(self.info.stack_reserve.max(1 << 20) as usize).spawn(move || {
+            for (name, dll) in dlls {
+                unsafe { dll.attach() }.with_context(|| format!("attaching {name}"))?;
+            }
+            unsafe { self.run_tls_callbacks(crate::DLL_PROCESS_ATTACH) };
+            let entry: unsafe extern "win64" fn(*mut c_void) -> u32 = std::mem::transmute(self.base + self.info.entry_rva as usize);
+            Ok(unsafe { entry(std::ptr::null_mut()) })
+        }).context("spawning title main thread")?;
+        Ok(handle)
     }
 
     /// Unmaps the image.
