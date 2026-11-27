@@ -153,8 +153,10 @@ pub fn load_title_dlls(
     cache_dir: &Path,
     wanted: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<(String, LoadedImage)>> {
-    // Placeholder implementation
-    Ok(Vec::new())
+    let mut loaded = Vec::new();
+    let mut seen = HashSet::new();
+    map_dlls(main, title_dir, cache_dir, wanted, &mut seen, &mut loaded)?;
+    Ok(loaded)
 }
 
 /// Maps the DLL `name` from `title_dir` like [`load_title_dlls`] does, with
@@ -167,8 +169,10 @@ pub fn load_title_dll(
     cache_dir: &Path,
     wanted: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<(String, LoadedImage)>> {
-    // Placeholder implementation
-    Ok(Vec::new())
+    let mut loaded = Vec::new();
+    let mut seen = HashSet::new();
+    map_dll(name, title_dir, cache_dir, wanted, &mut seen, &mut loaded)?;
+    Ok(loaded)
 }
 
 fn map_imports(
@@ -178,18 +182,48 @@ fn map_imports(
     seen: &mut HashSet<String>,
     loaded: &mut Vec<(String, LoadedImage)>,
 ) -> Result<()> {
-    // Placeholder implementation
+    for module in info.imports.iter().chain(&info.delay_imports) {
+        for entry in &module.entries {
+            if !wanted(&module.dll) {
+                continue;
+            }
+            if seen.contains(&module.dll) {
+                continue;
+            }
+            seen.insert(module.dll.clone());
+            let original = crate::prepare(&module.dll)?;
+            let prepared = load(&original, dirs.1)?;
+            map_imports(&prepared.info, dirs, wanted, seen, loaded)?;
+            map_dll(&module.dll, dirs, wanted, seen, loaded)?;
+        }
+    }
     Ok(())
 }
 
 fn map_dll(
     name: &str,
-    dirs: (&Path, &Path),
+    title_dir: &Path,
+    cache_dir: &Path,
     wanted: &dyn Fn(&str) -> bool,
     seen: &mut HashSet<String>,
     loaded: &mut Vec<(String, LoadedImage)>,
 ) -> Result<()> {
-    // Placeholder implementation
+    if !wanted(name) {
+        return Ok(());
+    }
+    if seen.contains(name) {
+        return Ok(());
+    }
+    seen.insert(name.clone());
+    let path = title_dir.join(name);
+    if !path.exists() {
+        return Ok(());
+    }
+    let bytes = std::fs::read(&path)?;
+    let original = crate::prepare(&name)?;
+    let prepared = load(&original, cache_dir)?;
+    loaded.push((name.to_string(), prepared));
+    map_imports(&prepared.info, (title_dir, cache_dir), wanted, seen, loaded)?;
     Ok(())
 }
 
@@ -319,13 +353,19 @@ impl LoadedImage {
     /// # Safety
     /// Runs title code. Imports must be bound first.
     pub unsafe fn run_tls_callbacks(&self, reason: u32) {
-        // Placeholder implementation
+        for &rva in &self.info.tls.callback_rvas {
+            let callback: unsafe extern "win64" fn(*mut c_void, u32, *mut c_void) = unsafe { std::mem::transmute(self.base + rva as usize) };
+            callback(std::ptr::null_mut(), reason, std::ptr::null_mut());
+        }
     }
 
     /// # Safety
     /// See [`Self::run_tls_callbacks`].
     unsafe fn tls_callbacks(&self, reason: u32, reserved: *mut c_void) {
-        // Placeholder implementation
+        for &rva in &self.info.tls.callback_rvas {
+            let callback: unsafe extern "win64" fn(*mut c_void, u32, *mut c_void) = unsafe { std::mem::transmute(self.base + rva as usize) };
+            callback(std::ptr::null_mut(), reason, reserved);
+        }
     }
 
     /// Initialises a DLL as the Windows loader would: its TLS callbacks,
@@ -336,7 +376,11 @@ impl LoadedImage {
     /// Runs title code. Imports must be bound first, and the DLLs this one
     /// depends on attached.
     pub unsafe fn attach(&self) -> Result<()> {
-        // Placeholder implementation
+        self.run_tls_callbacks(crate::DLL_PROCESS_ATTACH);
+        if self.info.is_dll() && self.info.entry_rva != 0 {
+            let entry: unsafe extern "win64" fn(*mut c_void) -> i32 = unsafe { std::mem::transmute(self.base + self.info.entry_rva as usize) };
+            entry(std::ptr::null_mut());
+        }
         Ok(())
     }
 
@@ -347,7 +391,11 @@ impl LoadedImage {
     /// Runs title code. The image must have been attached (or its attach
     /// failed), and no other thread may be using it.
     pub unsafe fn detach(&self) {
-        // Placeholder implementation
+        self.run_tls_callbacks(crate::DLL_PROCESS_DETACH);
+        if self.info.is_dll() && self.info.entry_rva != 0 {
+            let entry: unsafe extern "win64" fn(*mut c_void) -> i32 = unsafe { std::mem::transmute(self.base + self.info.entry_rva as usize) };
+            entry(std::ptr::null_mut());
+        }
     }
 
     /// Runs the image's TLS callbacks with `reason`, then, if `dll_main` and
@@ -362,8 +410,13 @@ impl LoadedImage {
         dll_main: bool,
         reserved: *mut c_void,
     ) -> Option<i32> {
-        // Placeholder implementation
-        None
+        self.run_tls_callbacks(reason);
+        if dll_main && self.info.is_dll() && self.info.entry_rva != 0 {
+            let entry: unsafe extern "win64" fn(*mut c_void, u32, *mut c_void) -> i32 = unsafe { std::mem::transmute(self.base + self.info.entry_rva as usize) };
+            Some(entry(reserved))
+        } else {
+            None
+        }
     }
 
     /// Starts the title: on a new thread with the stack size from the image
