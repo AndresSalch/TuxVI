@@ -154,8 +154,7 @@ pub fn load_title_dlls(
     wanted: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<(String, LoadedImage)>> {
     let mut loaded = Vec::new();
-    let mut seen = HashSet::new();
-    map_dlls(main, title_dir, cache_dir, wanted, &mut seen, &mut loaded)?;
+    map_imports(main, (title_dir, cache_dir), wanted, &mut HashSet::new(), &mut loaded)?;
     Ok(loaded)
 }
 
@@ -170,8 +169,7 @@ pub fn load_title_dll(
     wanted: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<(String, LoadedImage)>> {
     let mut loaded = Vec::new();
-    let mut seen = HashSet::new();
-    map_dll(name, title_dir, cache_dir, wanted, &mut seen, &mut loaded)?;
+    map_imports(name, (title_dir, cache_dir), wanted, &mut HashSet::new(), &mut loaded)?;
     Ok(loaded)
 }
 
@@ -183,47 +181,28 @@ fn map_imports(
     loaded: &mut Vec<(String, LoadedImage)>,
 ) -> Result<()> {
     for module in info.imports.iter().chain(&info.delay_imports) {
-        for entry in &module.entries {
-            if !wanted(&module.dll) {
-                continue;
-            }
-            if seen.contains(&module.dll) {
-                continue;
-            }
-            seen.insert(module.dll.clone());
-            let original = crate::prepare(&module.dll)?;
-            let prepared = load(&original, dirs.1)?;
-            map_imports(&prepared.info, dirs, wanted, seen, loaded)?;
-            map_dll(&module.dll, dirs, wanted, seen, loaded)?;
-        }
+        map_dll(&module.dll, dirs, wanted, seen, loaded)?;
     }
     Ok(())
 }
 
 fn map_dll(
     name: &str,
-    title_dir: &Path,
-    cache_dir: &Path,
+    dirs: (&Path, &Path),
     wanted: &dyn Fn(&str) -> bool,
     seen: &mut HashSet<String>,
     loaded: &mut Vec<(String, LoadedImage)>,
 ) -> Result<()> {
-    if !wanted(name) {
+    let name = name.to_ascii_lowercase();
+    let path = dirs.0.join(&name);
+    if !seen.insert(name.clone()) || !wanted(&name) || !path.is_file() {
         return Ok(());
     }
-    if seen.contains(name) {
-        return Ok(());
-    }
-    seen.insert(name.clone());
-    let path = title_dir.join(name);
-    if !path.exists() {
-        return Ok(());
-    }
-    let bytes = std::fs::read(&path)?;
-    let original = crate::prepare(&name)?;
-    let prepared = load(&original, cache_dir)?;
-    loaded.push((name.to_string(), prepared));
-    map_imports(&prepared.info, (title_dir, cache_dir), wanted, seen, loaded)?;
+    let original = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    let prepared = crate::prepare(&original).with_context(|| format!("preparing {}", path.display()))?;
+    let image = load(&prepared, dirs.1).with_context(|| format!("loading {}", path.display()))?;
+    map_imports(&image.info, dirs, wanted, seen, loaded)?;
+    loaded.push((name, image));
     Ok(())
 }
 
