@@ -96,6 +96,26 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
     let _ = dir;
 }
 
+#[cfg(not(windows))]
+pub extern "win64" fn XMemAlloc(size: usize, _attributes: u64) -> *mut c_void {
+    super::xmem_linux::XMemAlloc(size, 0)
+}
+
+#[cfg(not(windows))]
+pub extern "win64" fn XMemFree(address: *mut c_void, _attributes: u64) -> i32 {
+    super::xmem_linux::XMemFree(address, 0)
+}
+
+#[cfg(not(windows))]
+pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
+    super::xmem_linux::map_alias(to, from, len)
+}
+
+#[cfg(not(windows))]
+pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
+    super::xmem_linux::map_aliases(ranges)
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "d3d12x",

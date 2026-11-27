@@ -73,10 +73,10 @@ pub(crate) fn all() -> Vec<HleModule> {
     #[cfg(windows)]
     all.push(xmem::module());
     #[cfg(windows)]
-    all.push(xsystem::module());
-    #[cfg(windows)]
     if fidelityfx::serving() {
         all.push(fidelityfx::module());
     }
+    #[cfg(not(windows))]
+    all.push(xmem_linux::module());
     all
 }
