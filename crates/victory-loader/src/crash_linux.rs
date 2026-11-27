@@ -32,7 +32,11 @@ pub fn locate(address: usize) -> String {
     let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
     for line in maps.lines() {
         if let Some((start, end)) = line.split_once('-') {
-            let start = usize::from_str_radix(start.trim_start_matches('0x'), 16).unwrap();
+            let start = if start.starts_with("0x") {
+                usize::from_str_radix(start.trim_start_matches("0x"), 16).unwrap()
+            } else {
+                usize::from_str_radix(start, 16).unwrap()
+            };
             let end = usize::from_str_radix(end.trim_end_matches(' '), 16).unwrap();
             if start <= address && address < end {
                 return line.to_string();
