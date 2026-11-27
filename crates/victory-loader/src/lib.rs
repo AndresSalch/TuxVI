@@ -56,7 +56,7 @@ pub use windows::{
 };
 
 #[cfg(not(windows))]
-mod linux;
+pub mod linux;
 #[cfg(not(windows))]
 pub mod crash_linux;
 #[cfg(not(windows))]

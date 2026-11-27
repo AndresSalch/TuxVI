@@ -96,7 +96,7 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
                 let block_size = u32::from_le_bytes(cur[4..8].try_into().unwrap()) as usize;
                 if block_size < 8 || block_size > cur.len() { break; }
                 for chunk in cur[8..block_size].chunks_exact(2) {
-                    let entry = u16::from_le_bytes([chunk, chunk]);
+                    let entry = u16::from_le_bytes([chunk[0], chunk[1]]);
                     if (entry >> 12) == 10 {
                         let target = (base + page_rva + (entry & 0x0FFF) as usize) as *mut u64;
                         // SAFETY: target lies within mapped relocatable section.
@@ -236,70 +236,51 @@ impl LoadedImage {
     }
 
     pub unsafe fn run_tls_callbacks(&self, reason: u32) {
-        let tls_callbacks = self.info.tls_callbacks;
-        if tls_callbacks.is_empty() {
-            return;
-        }
-        let tls_data = (self.base + tls_callbacks.data_rva as usize) as *const u64;
-        let callback_count = tls_callbacks.callback_count as usize;
-        for i in 0..callback_count {
-            let callback = (self.base + tls_callbacks.callbacks[i as usize] as usize) as *const unsafe extern "win64" fn(*mut c_void, u32, *mut c_void) -> i32;
-            callback(self.base as *mut c_void, reason, tls_data);
+        unsafe { self.tls_callbacks(reason, std::ptr::null_mut()) }
+    }
+
+    unsafe fn tls_callbacks(&self, reason: u32, reserved: *mut c_void) {
+        let Some(tls) = &self.info.tls else { return };
+        for &rva in &tls.callback_rvas {
+            type TlsCallback = unsafe extern "win64" fn(*mut c_void, u32, *mut c_void);
+            let cb: TlsCallback = unsafe { std::mem::transmute(self.base + rva as usize) };
+            unsafe { cb(self.base as *mut c_void, reason, reserved) };
         }
     }
 
     pub unsafe fn attach(&self) -> Result<()> {
-        self.run_tls_callbacks(DLL_PROCESS_ATTACH);
+        if unsafe { self.notify(DLL_PROCESS_ATTACH, true, std::ptr::null_mut()) } == Some(0) {
+            bail!("DllMain returned FALSE");
+        }
         Ok(())
     }
 
     pub unsafe fn detach(&self) {
-        self.run_tls_callbacks(DLL_PROCESS_DETACH);
+        unsafe { self.notify(DLL_PROCESS_DETACH, true, std::ptr::null_mut()) };
     }
 
     pub(crate) unsafe fn notify(&self, reason: u32, dll_main: bool, reserved: *mut c_void) -> Option<i32> {
-        let entry_point = self.info.entry_point;
-        if entry_point == 0 {
-            return None;
-        }
-        let entry_point = (self.base + entry_point as usize) as *const unsafe extern "win64" fn(*mut c_void, u32, *mut c_void) -> i32;
-        entry_point(self.base as *mut c_void, reason, reserved)
+        unsafe { self.tls_callbacks(reason, reserved) };
+        if !dll_main || !self.info.is_dll() || self.info.entry_rva == 0 { return None; }
+        type DllMain = unsafe extern "win64" fn(*mut c_void, u32, *mut c_void) -> i32;
+        let main: DllMain = unsafe { std::mem::transmute(self.base + self.info.entry_rva as usize) };
+        Some(unsafe { main(self.base as *mut c_void, reason, reserved) })
     }
 
     pub unsafe fn spawn_main(self: Arc<Self>, dlls: Vec<(String, LoadedImage)>) -> Result<std::thread::JoinHandle<Result<u32>>> {
-        let handle = std::thread::spawn(move || {
-            let mut args: Vec<*const c_char> = Vec::new();
-            args.push(std::ffi::CString::new("/proc/self/exe").unwrap().as_ptr());
-            args.push(std::ffi::CString::new("main").unwrap().as_ptr());
-            args.push(std::ptr::null());
-            let env: Vec<*const c_char> = Vec::new();
-            let env_ptr: *const *const c_char = env.as_ptr();
-            let mut status: i32 = 0;
-            let pid = unsafe { libc::fork() };
-            if pid == -1 {
-                bail!("fork failed");
-            } else if pid == 0 {
-                unsafe {
-                    libc::execve("/proc/self/exe", args.as_ptr() as *const *const c_char, env_ptr);
-                    libc::exit(1);
-                }
-            } else {
-                let mut wstatus: i32 = 0;
-                unsafe {
-                    libc::waitpid(pid, &mut wstatus, 0);
-                }
-                if libc::WIFEXITED(wstatus) {
-                    status = libc::WEXITSTATUS(wstatus);
-                } else if libc::WIFSIGNALED(wstatus) {
-                    status = -libc::WTERMSIG(wstatus);
-                }
-                Ok(status)
+        let stack = (self.info.stack_reserve as usize).max(1 << 20);
+        std::thread::Builder::new().name("title-main".into()).stack_size(stack).spawn(move || {
+            for (name, dll) in &dlls {
+                unsafe { dll.attach() }.with_context(|| format!("attaching {name}"))?;
             }
-        });
-        Ok(handle)
+            unsafe { self.run_tls_callbacks(DLL_PROCESS_ATTACH) };
+            type Entry = unsafe extern "win64" fn(*mut c_void) -> u32;
+            let entry: Entry = unsafe { std::mem::transmute(self.base + self.info.entry_rva as usize) };
+            Ok(unsafe { entry(std::ptr::null_mut()) })
+        }).context("spawning title main thread")
     }
 
     pub unsafe fn unload(self) {
-        unsafe { libc::munmap(self.base as *mut c_void, self.size); }
+        unsafe { libc::munmap(self.base as *mut c_void, self.size) };
     }
 }
