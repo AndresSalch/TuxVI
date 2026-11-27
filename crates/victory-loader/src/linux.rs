@@ -93,29 +93,25 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         }
     }
 
-    if let Some(delta) = (base as isize).wrapping_sub(prepared.info.image_base as isize) {
-        if let Some(reloc_sec) = prepared.info.sections.iter().find(|s| s.name == ".reloc") {
-            let start = reloc_sec.file_offset as usize;
-            let end = (start + reloc_sec.file_size as usize).min(prepared.bytes.len());
-            let mut cursor = &prepared.bytes[start..end];
-            while cursor.len() >= 8 {
-                let page_rva = u32::from_le_bytes(cursor[0..4].try_into().unwrap()) as usize;
-                let block_size = u32::from_le_bytes(cursor[4..8].try_into().unwrap()) as usize;
-                if block_size < 8 || block_size > cursor.len() {
-                    break;
+    let delta = (base as isize).wrapping_sub(prepared.info.image_base as isize);
+    if delta != 0 {
+        for sec in &prepared.info.sections {
+            let start = sec.rva as usize;
+            let end = (start + sec.size) as usize;
+            for page in (start..end).step_by(4096) {
+                let page_start = page & !4095;
+                let page_end = (page + 4096).min(end);
+                let page_len = page_end - page_start;
+                let page_ptr = (base + page_start) as *mut u8;
+                unsafe {
+                    mprotect(page_ptr as *mut c_void, page_len, PROT_READ | PROT_WRITE);
+                    std::ptr::copy_nonoverlapping(
+                        page_ptr,
+                        page_ptr.add(delta as usize),
+                        page_len,
+                    );
+                    mprotect(page_ptr as *mut c_void, page_len, PROT_READ);
                 }
-                for chunk in cursor[8..block_size].chunks_exact(2) {
-                    let entry = u16::from_le_bytes([chunk[0], chunk[1]]);
-                    if (entry >> 12) == 10 {
-                        let offset = (entry & 0x0FFF) as usize;
-                        let target = (base + page_rva + offset) as *mut u64;
-                        unsafe {
-                            let val = target.read_unaligned();
-                            target.write_unaligned((val as isize).wrapping_add(delta) as u64);
-                        }
-                    }
-                }
-                cursor = &cursor[block_size..];
             }
         }
     }
@@ -214,9 +210,9 @@ impl ImportResolver for WithTitleDlls<'_> {
             .find(|(name, _)| name.eq_ignore_ascii_case(dll))
             .and_then(|(_, image)| image.export_symbol(symbol))
             .map_or(Resolution::Missing, |address| Resolution::Found {
-                address,
-                provenance: Provenance::Title,
-            })
+            address,
+            provenance: Provenance::Title,
+        })
     }
 }
 
@@ -237,8 +233,7 @@ impl LoadedImage {
 
     /// Address of an export of the image, if it has one by that name.
     pub fn export(&self, name: &str) -> Option<usize> {
-        let name = CString::new(name).ok()?;
-        self.info.exports.iter().find(|exp| exp.name.to_lowercase() == name.to_lowercase()).map(|exp| self.base + exp.rva.unwrap() as usize)
+        self.info.exports.iter().find(|exp| exp.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name))).map(|exp| self.base + exp.rva.unwrap() as usize)
     }
 
     /// Address of an export, by name or ordinal.
@@ -312,9 +307,9 @@ impl LoadedImage {
             let slot = (self.base + rva as usize) as *mut u64;
             let mut old = 0;
             unsafe {
-                mprotect(slot as *mut c_void, 8, PROT_READ | PROT_WRITE, &mut old);
+                mprotect(slot as *mut c_void, 4096, PROT_READ | PROT_WRITE, &mut old);
                 slot.write_volatile(address as u64);
-                mprotect(slot as *mut c_void, 8, old, &mut old);
+                mprotect(slot as *mut c_void, 4096, old, &mut old);
             }
         }
         Ok(())
@@ -383,14 +378,12 @@ impl LoadedImage {
         self: Arc<Self>,
         dlls: Vec<(String, LoadedImage)>,
     ) -> Result<std::thread::JoinHandle<Result<u32>>> {
-        // Placeholder implementation
-        Ok(std::thread::Builder::new()
-            .name("title-main".into())
-            .stack_size(self.info.stack_reserve as usize)
-            .spawn(move || {
-                Ok(0)
-            })
-            .context("spawning title main thread"))
+        for (name, dll) in dlls {
+            unsafe { dll.attach() }?;
+        }
+        unsafe { self.run_tls_callbacks(crate::DLL_PROCESS_ATTACH) }?;
+        let entry: unsafe extern "win64" fn(*mut c_void) -> u32 = std::mem::transmute(self.base + self.info.entry_rva as usize);
+        Ok(unsafe { entry(std::ptr::null_mut()) })
     }
 
     /// Unmaps the image.
