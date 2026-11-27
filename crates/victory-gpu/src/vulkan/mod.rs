@@ -134,8 +134,7 @@ pub(crate) fn context() -> Result<&'static VulkanContext> {
     Ok(VK.get().unwrap())
 }
 
-pub(crate) mod memory;
-
+pub(crate) mod shader;
 pub(crate) mod exec;
 
 #[cfg(test)]
