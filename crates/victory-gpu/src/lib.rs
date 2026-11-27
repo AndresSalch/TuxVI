@@ -138,3 +138,11 @@ pub use watch::{
     title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
     writing as kernel_will_write,
 };
+#[cfg(not(windows))]
+pub(crate) mod watch_linux;
+#[cfg(not(windows))]
+pub use watch_linux::{
+    kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading,
+    title_memory_remapped, title_memory_remapping, title_memory_splitting,
+    title_memory_unmapping, title_memory_written, writing as kernel_will_write,
+};
