@@ -136,6 +136,8 @@ pub(crate) fn context() -> Result<&'static VulkanContext> {
 
 pub(crate) mod memory;
 
+pub(crate) mod exec;
+
 #[cfg(test)]
 mod tests {
     use super::*;
