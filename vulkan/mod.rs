@@ -1,107 +1,137 @@
+use std::sync::OnceLock;
+
+use anyhow::{Context, Result, bail};
 use ash::vk;
-use ash::{Entry, Instance, PhysicalDevice, Device, Queue, PhysicalDeviceFeatures2, PhysicalDeviceVulkan13Features};
-use ash::extensions::ext::external_memory_host;
-use once_cell::sync::OnceLock;
-use std::sync::Arc;
 
 pub(crate) struct VulkanContext {
-    device_name: String,
-    has_external_host_memory: bool,
-    entry: Entry,
-    instance: Instance,
-    physical_device: PhysicalDevice,
-    device: Device,
-    graphics_queue: Queue,
-    graphics_family: u32,
-    memory_props: vk::PhysicalDeviceMemoryProperties,
+    pub(crate) entry: ash::Entry,
+    pub(crate) instance: ash::Instance,
+    pub(crate) physical_device: vk::PhysicalDevice,
+    pub(crate) device: ash::Device,
+    pub(crate) graphics_queue: vk::Queue,
+    pub(crate) graphics_family: u32,
+    pub(crate) memory_props: vk::PhysicalDeviceMemoryProperties,
+    pub(crate) device_name: String,
+    pub(crate) has_external_host_memory: bool,
 }
 
 impl VulkanContext {
-    pub(crate) fn context() -> anyhow::Result<&'static VulkanContext> {
-        static CONTEXT: OnceLock<VulkanContext> = OnceLock::new();
-        CONTEXT.get_or_init(|| VulkanContext::new())
-    }
+    pub(crate) fn new() -> Result<Self> {
+        // SAFETY: loading libvulkan.so.1 via ash Entry.
+        let entry = unsafe { ash::Entry::load() }.context("loading Vulkan loader")?;
+        let app_info = vk::ApplicationInfo::default()
+            .application_name(c"TuxIV")
+            .application_version(vk::make_api_version(0, 0, 1, 0))
+            .engine_name(c"TuxIV")
+            .api_version(vk::make_api_version(0, 1, 3, 0));
+        let inst_info = vk::InstanceCreateInfo::default().application_info(&app_info);
+        // SAFETY: valid InstanceCreateInfo.
+        let instance = unsafe { entry.create_instance(&inst_info, None) }
+            .context("creating Vulkan 1.3 instance")?;
 
-    fn new() -> anyhow::Result<VulkanContext> {
-        let entry = Entry::load()?;
-        let app_info = vk::ApplicationInfo::builder()
-            .application_name("victory-gpu")
-            .application_version(vk::make_api_version(0, 1, 0, 0))
-            .engine_name("No Engine")
-            .engine_version(vk::make_api_version(0, 1, 0, 0))
-            .api_version(vk::make_api_version(0, 1, 3, 0))
-            .build();
+        // SAFETY: enumerating physical devices on a valid instance.
+        let devices = unsafe { instance.enumerate_physical_devices() }
+            .context("enumerating Vulkan physical devices")?;
+        if devices.is_empty() {
+            bail!("no Vulkan physical devices found");
+        }
 
-        let create_info = vk::InstanceCreateInfo::builder()
-            .application_info(&app_info)
-            .enabled_extensions(&[external_memory_host::NAME])
-            .build();
-
-        let instance = entry.create_instance(&create_info, None)?;
-
-        let physical_devices = instance.enumerate_physical_devices()?;
-        let physical_device = physical_devices
+        let physical_device = devices
             .iter()
+            .copied()
             .find(|&pd| {
-                let props = instance.get_physical_device_properties(*pd);
-                props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU || props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU
+                // SAFETY: querying properties on a valid physical device.
+                let props = unsafe { instance.get_physical_device_properties(pd) };
+                props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU
             })
-            .unwrap_or_else(|| physical_devices[0]);
+            .unwrap_or(devices);
 
-        let queue_family_index = instance
-            .get_physical_device_queue_family_properties(physical_device)
+        // SAFETY: querying properties and extensions on chosen physical device.
+        let props = unsafe { instance.get_physical_device_properties(physical_device) };
+        let device_name = props
+            .device_name_as_c_str()
+            .unwrap_or(c"unknown")
+            .to_string_lossy()
+            .into_owned();
+        let memory_props =
+            unsafe { instance.get_physical_device_memory_properties(physical_device) };
+        let exts = unsafe { instance.enumerate_device_extension_properties(physical_device) }
+            .unwrap_or_default();
+        let has_external_host_memory = exts.iter().any(|ext| {
+            ext.extension_name_as_c_str()
+                .is_ok_and(|n| n == ash::ext::external_memory_host::NAME)
+        });
+
+        // SAFETY: querying queue families on chosen physical device.
+        let families =
+            unsafe { instance.get_physical_device_queue_family_properties(physical_device) };
+        let graphics_family = families
             .iter()
-            .enumerate()
-            .find(|&(_, qf)| qf.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE))
-            .map(|(i, _)| i as u32)
-            .unwrap();
+            .position(|f| f.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE))
+            .unwrap_or(0) as u32;
 
-        let queue_create_info = vk::DeviceQueueCreateInfo::builder()
-            .queue_family_index(queue_family_index)
-            .queues(&[1.0])
-            .build();
+        let priorities = [1.0_f32];
+        let queue_infos = [vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(graphics_family)
+            .queue_priorities(&priorities)];
+        let mut enabled_exts: Vec<*const i8> = Vec::new();
+        if has_external_host_memory {
+            enabled_exts.push(ash::ext::external_memory_host::NAME.as_ptr());
+        }
+        let mut features13 = vk::PhysicalDeviceVulkan13Features::default()
+            .dynamic_rendering(true)
+            .synchronization2(true);
+        let dev_info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queue_infos)
+            .enabled_extension_names(&enabled_exts)
+            .push_next(&mut features13);
 
-        let mut features13 = PhysicalDeviceVulkan13Features::default();
-        features13.dynamic_rendering = true;
-        features13.synchronization2 = true;
+        // SAFETY: valid DeviceCreateInfo on chosen physical device.
+        let device = unsafe { instance.create_device(physical_device, &dev_info, None) }
+            .context("creating Vulkan 1.3 logical device")?;
+        // SAFETY: queue 0 was created in `queue_infos`.
+        let graphics_queue = unsafe { device.get_device_queue(graphics_family, 0) };
 
-        let device_create_info = vk::DeviceCreateInfo::builder()
-            .queue_create_infos(&[queue_create_info])
-            .enabled_features(&PhysicalDeviceFeatures2::builder().features(features13).build())
-            .build();
+        tracing::info!(
+            gpu = %device_name,
+            external_host_mem = has_external_host_memory,
+            "Vulkan 1.3 device initialized"
+        );
 
-        let device = instance.create_device(physical_device, &device_create_info, None)?;
-
-        let device_name = instance.get_physical_device_properties(physical_device).device_name.to_string_lossy().into_owned();
-        let has_external_host_memory = instance
-            .enumerate_device_extension_properties(physical_device, None)?
-            .iter()
-            .any(|ep| ep.extension_name == external_memory_host::NAME);
-
-        let graphics_queue = device.get_device_queue(queue_family_index, 0);
-        let memory_props = instance.get_physical_device_memory_properties(physical_device);
-
-        Ok(VulkanContext {
-            device_name,
-            has_external_host_memory,
+        Ok(Self {
             entry,
             instance,
             physical_device,
             device,
             graphics_queue,
-            graphics_family: queue_family_index,
+            graphics_family,
             memory_props,
+            device_name,
+            has_external_host_memory,
         })
     }
 }
 
 impl Drop for VulkanContext {
     fn drop(&mut self) {
+        // SAFETY: shutting down Vulkan device and instance on drop.
         unsafe {
+            let _ = self.device.device_wait_idle();
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
         }
     }
+}
+
+static VK: OnceLock<VulkanContext> = OnceLock::new();
+
+pub(crate) fn context() -> Result<&'static VulkanContext> {
+    if let Some(vk) = VK.get() {
+        return Ok(vk);
+    }
+    let vk = VulkanContext::new()?;
+    let _ = VK.set(vk);
+    Ok(VK.get().unwrap())
 }
 
 #[cfg(test)]
@@ -109,10 +139,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn initializes_vulkan_device() -> anyhow::Result<()> {
-        let vk = VulkanContext::context()?;
-        println!("Device Name: {}", vk.device_name);
-        println!("Has External Host Memory: {}", vk.has_external_host_memory);
-        Ok(())
+    fn initializes_vulkan_device() {
+        let vk = context().expect("failed to initialize Vulkan 1.3 device");
+        eprintln!(
+            "Vulkan 1.3 initialized on GPU: {} (VK_EXT_external_memory_host={})",
+            vk.device_name, vk.has_external_host_memory
+        );
+        assert!(!vk.device_name.is_empty());
     }
 }
