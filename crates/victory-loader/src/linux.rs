@@ -21,6 +21,7 @@ use crate::{
 pub struct LoadedImage {
     pub(crate) base: usize,
     pub(crate) size: usize,
+    pub(crate) path: PathBuf,
     pub(crate) info: ImageInfo,
 }
 
@@ -44,12 +45,115 @@ pub struct BindReport {
     pub missing: Vec<MissingImport>,
 }
 
-mod linux_exec;
-pub use linux_exec::{load_title_dll, load_title_dlls};
+pub struct WithTitleDlls<'a> {
+    pub inner: &'a dyn ImportResolver,
+    pub dlls: &'a [(String, LoadedImage)],
+}
 
-fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
-    crate::publish::write_if_changed(path, bytes)
-        .with_context(|| format!("publishing {}", path.display()))
+impl<'a> ImportResolver for WithTitleDlls<'a> {
+    fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
+        self.inner.resolve(dll, symbol)
+    }
+}
+
+mod crash_linux;
+pub use crash_linux::{locate, log_crash, log_crashes_to, note_title_output, report_crashes, save_on_crash};
+
+pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
+    victory_core::ensure_outside_repo(dir)?;
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(prepared.file_name());
+    crate::publish::write_if_changed(&path, &prepared.bytes)?;
+    let size = (prepared.info.size_of_image as usize).max(4096).next_multiple_of(4096);
+    let ptr = unsafe { libc::mmap(prepared.info.image_base as *mut c_void, size, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
+    if ptr == libc::MAP_FAILED {
+        bail!("mmap failed");
+    }
+    let base = ptr as usize;
+    if base != prepared.info.image_base as usize && !prepared.info.has_relocations {
+        unsafe { libc::munmap(ptr, size) };
+        bail!("no relocations");
+    }
+    let headers_end = prepared.info.sections.iter().map(|s| s.file_offset as usize).min().unwrap_or(0x400).min(prepared.bytes.len()).min(size);
+    unsafe {
+        libc::memcpy(ptr as *mut c_void, prepared.bytes.as_ptr() as *const c_void, headers_end);
+    }
+    for sec in prepared.info.sections.iter() {
+        let rva = sec.rva as usize;
+        let len = (sec.file_size as usize).min(prepared.bytes.len().saturating_sub(sec.file_offset as usize)).min(size.saturating_sub(rva as usize));
+        if len > 0 {
+            unsafe {
+                libc::memcpy((ptr as usize + rva) as *mut c_void, (prepared.bytes.as_ptr() as usize + sec.file_offset as usize) as *const c_void, len);
+            }
+        }
+    }
+    if let Some(reloc) = prepared.info.sections.iter().find(|s| s.name == ".reloc") {
+        let delta = (base as isize).wrapping_sub(prepared.info.image_base as isize);
+        if delta != 0 {
+            let data = &prepared.bytes[reloc.file_offset as usize..reloc.file_offset as usize + reloc.file_size as usize];
+            for &entry in data.chunks(8) {
+                let offset = u64::from_le_bytes(entry);
+                if offset != 0 {
+                    let addr = (base as u64 + offset) as usize;
+                    let value = unsafe { *(addr as *const u64) };
+                    let new_value = value.wrapping_add(delta as u64);
+                    unsafe { *(addr as *mut u64) = new_value };
+                }
+            }
+        }
+    }
+    for sec in prepared.info.sections.iter() {
+        let prot = if (sec.characteristics & 0x8000_0000) != 0 {
+            libc::PROT_READ | libc::PROT_WRITE
+        } else if (sec.characteristics & 0x2000_0000) != 0 {
+            libc::PROT_READ | libc::PROT_EXEC
+        } else {
+            libc::PROT_READ
+        };
+        let page_start = (base + sec.virtual_address as usize) & !(4095);
+        let page_len = (sec.virtual_size as usize).max(4096).next_multiple_of(4096);
+        unsafe {
+            mprotect(page_start as *mut c_void, page_len, prot);
+        }
+    }
+    Ok(LoadedImage {
+        base,
+        size,
+        path,
+        info: prepared.info.clone(),
+    })
+}
+
+pub fn load_title_dlls(title_dir: &Path, resolver: &dyn ImportResolver) -> Result<Vec<LoadedImage>> {
+    let mut dlls = Vec::new();
+    let mut visited = HashSet::new();
+    load_title_dll(title_dir, resolver, &mut dlls, &mut visited)?;
+    Ok(dlls)
+}
+
+fn load_title_dll(
+    dir: &Path,
+    resolver: &dyn ImportResolver,
+    dlls: &mut Vec<LoadedImage>,
+    visited: &mut HashSet<String>,
+) -> Result<()> {
+    if visited.contains(dir.to_str().unwrap()) {
+        return Ok(());
+    }
+    visited.insert(dir.to_str().unwrap().to_owned());
+    let mut entries = std::fs::read_dir(dir)?;
+    while let Some(entry) = entries.next() {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            load_title_dll(&path, resolver, dlls, visited)?;
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some("dll") {
+            let prepared = prepare(&path)?;
+            let dll = load(&prepared, dir)?;
+            dlls.push(dll);
+        }
+    }
+    Ok(())
 }
 
 impl LoadedImage {
@@ -79,11 +183,7 @@ impl LoadedImage {
     ///
     /// Each import goes to `resolver`; whatever it cannot resolve gets an
     /// unimplemented-import stub that behaves according to `policy`.
-    pub fn bind_imports(
-        &self,
-        resolver: &dyn ImportResolver,
-        policy: UnimplementedPolicy,
-    ) -> Result<BindReport> {
+    pub fn bind_imports(&self, resolver: &dyn ImportResolver, policy: UnimplementedPolicy) -> Result<BindReport> {
         let mut report = BindReport::default();
         let mut slots: Vec<(u32, usize)> = Vec::with_capacity(self.info.import_count());
         let mut unresolved: Vec<(u32, &str, &ImportSymbol)> = Vec::new();
@@ -143,5 +243,73 @@ impl LoadedImage {
             }
         }
         Ok(())
+    }
+
+    pub unsafe fn run_tls_callbacks(&self, reason: u32) {
+        let tls_callbacks = self.info.tls_callbacks;
+        if tls_callbacks.is_empty() {
+            return;
+        }
+        let tls_data = (self.base + tls_callbacks.data_rva as usize) as *const u64;
+        let callback_count = tls_callbacks.callback_count as usize;
+        for i in 0..callback_count {
+            let callback = (self.base + tls_callbacks.callbacks[i as usize] as usize) as *const unsafe extern "win64" fn(*mut c_void, u32, *mut c_void) -> i32;
+            callback(self.base as *mut c_void, reason, tls_data);
+        }
+    }
+
+    pub unsafe fn attach(&self) -> Result<()> {
+        self.run_tls_callbacks(DLL_PROCESS_ATTACH);
+        Ok(())
+    }
+
+    pub unsafe fn detach(&self) {
+        self.run_tls_callbacks(DLL_PROCESS_DETACH);
+    }
+
+    pub(crate) unsafe fn notify(&self, reason: u32, dll_main: bool, reserved: *mut c_void) -> Option<i32> {
+        let entry_point = self.info.entry_point;
+        if entry_point == 0 {
+            return None;
+        }
+        let entry_point = (self.base + entry_point as usize) as *const unsafe extern "win64" fn(*mut c_void, u32, *mut c_void) -> i32;
+        entry_point(self.base as *mut c_void, reason, reserved)
+    }
+
+    pub unsafe fn spawn_main(self: Arc<Self>, dlls: Vec<(String, LoadedImage)>) -> Result<std::thread::JoinHandle<Result<u32>>> {
+        let handle = std::thread::spawn(move || {
+            let mut args: Vec<*const c_char> = Vec::new();
+            args.push(std::ffi::CString::new("/proc/self/exe").unwrap().as_ptr());
+            args.push(std::ffi::CString::new("main").unwrap().as_ptr());
+            args.push(std::ptr::null());
+            let env: Vec<*const c_char> = Vec::new();
+            let env_ptr: *const *const c_char = env.as_ptr();
+            let mut status: i32 = 0;
+            let pid = unsafe { libc::fork() };
+            if pid == -1 {
+                bail!("fork failed");
+            } else if pid == 0 {
+                unsafe {
+                    libc::execve("/proc/self/exe", args.as_ptr() as *const *const c_char, env_ptr);
+                    libc::exit(1);
+                }
+            } else {
+                let mut wstatus: i32 = 0;
+                unsafe {
+                    libc::waitpid(pid, &mut wstatus, 0);
+                }
+                if libc::WIFEXITED(wstatus) {
+                    status = libc::WEXITSTATUS(wstatus);
+                } else if libc::WIFSIGNALED(wstatus) {
+                    status = -libc::WTERMSIG(wstatus);
+                }
+                Ok(status)
+            }
+        });
+        Ok(handle)
+    }
+
+    pub unsafe fn unload(self) {
+        unsafe { libc::munmap(self.base as *mut c_void, self.size); }
     }
 }

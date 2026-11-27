@@ -61,7 +61,7 @@ mod linux;
 pub mod linux_exec;
 
 #[cfg(not(windows))]
-pub use linux_exec::{load_title_dll, load_title_dlls};
+pub use linux::{BindReport, LoadedImage, MissingImport, WithTitleDlls, load, load_title_dll, load_title_dlls};
 
 /// `DLL_PROCESS_ATTACH`, for TLS callbacks.
 pub const DLL_PROCESS_ATTACH: u32 = 1;
