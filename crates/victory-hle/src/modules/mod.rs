@@ -39,6 +39,8 @@ pub mod xgamesave;
 pub mod xgameui;
 #[cfg(windows)]
 pub mod xmem;
+#[cfg(not(windows))]
+pub mod xmem_linux;
 pub mod xnetworking;
 pub mod xpackage;
 pub mod xstore;
