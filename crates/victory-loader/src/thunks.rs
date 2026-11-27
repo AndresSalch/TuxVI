@@ -15,18 +15,6 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Result, bail};
-            // SAFETY: raise SIGTRAP before aborting so debuggers catch it on Linux.
-            unsafe {
-                libc::raise(libc::SIGTRAP);
-            }
-            std::process::abort();
-=======
-            // SAFETY: raise SIGTRAP before aborting so debuggers catch it on Linux.
-            unsafe {
-                libc::raise(libc::SIGTRAP);
-            }
-            std::process::abort();
->>>>>>> REPLACE
 
 /// What an unimplemented import does when called.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -100,7 +88,7 @@ impl ThunkBlock {
         let base = unsafe {
             libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0)
         } as *mut u8;
-        if base == libc::MAP_FAILED {
+        if base == libc::MAP_FAILED.cast() {
             bail!(
                 "mmap for import stubs failed: {}",
                 std::io::Error::last_os_error()
