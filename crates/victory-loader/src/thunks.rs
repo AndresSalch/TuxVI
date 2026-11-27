@@ -15,15 +15,6 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Result, bail};
-use windows_sys::Win32::System::Diagnostics::Debug::{
-    DebugBreak, FlushInstructionCache, IsDebuggerPresent,
-};
-use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect,
-};
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
-
-<<<<<<< SEARCH
             // SAFETY: raise SIGTRAP before aborting so debuggers catch it on Linux.
             unsafe {
                 libc::raise(libc::SIGTRAP);
