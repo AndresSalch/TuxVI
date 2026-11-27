@@ -18,6 +18,8 @@ victory-pipeline.workspace = true
 victory-shader = { workspace = true, features = ["host"] }
 libc.workspace = true
 ash = "0.38"
+ash-window = "0.13"
+winit = "0.30"
 
 [build-dependencies]
 blake3.workspace = true

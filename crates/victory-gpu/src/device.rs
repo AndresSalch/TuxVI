@@ -158,6 +158,16 @@ pub extern "system" fn create(
     if *iid == LEVEL_IIDS[8] {
         NEWER.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+    #[cfg(not(windows))]
+    if let Err(e) = crate::vulkan::context() {
+        tracing::error!(error = %e, "failed to initialize Vulkan 1.3 device");
+        return E_INVALIDARG;
+    }
+    #[cfg(not(windows))]
+    if let Err(e) = crate::vulkan::context() {
+        tracing::error!(error = %e, "failed to initialize Vulkan 1.3 device");
+        return E_INVALIDARG;
+    }
     object::answer(object::DEVICE, iid, Some(device()), out)
 }
 

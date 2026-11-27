@@ -136,6 +136,16 @@ fn ask(title: &str, _: &str, default: &str, _: u32) -> Option<String> {
     title.starts_with("Type").then(|| format!("{default}typed"))
 }
 
+#[cfg(not(windows))]
+mod dialog {
+    #[allow(dead_code)]
+    pub(super) fn ask(title: &str, description: &str, default: &str, _max: u32) -> Option<String> {
+        tracing::info!(%title, %description, "xgameui prompt auto-accepted default on Linux");
+        Some(default.to_owned())
+    }
+}
+
+#[cfg(windows)]
 mod dialog {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;

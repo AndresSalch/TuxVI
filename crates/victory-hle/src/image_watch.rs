@@ -28,12 +28,27 @@ fn words(text: &str) -> Vec<Word> {
 }
 
 /// `word` of the image at `base`; `None` if it cannot be read.
+#[cfg(not(windows))]
+fn read(base: usize, word: &Word) -> Option<u64> {
+    let mut value = [0u8; 8];
+    let local = libc::iovec {
+        iov_base: value.as_mut_ptr().cast(),
+        iov_len: word.bytes,
+    };
+    let remote = libc::iovec {
+        iov_base: (base + word.offset) as *mut libc::c_void,
+        iov_len: word.bytes,
+    };
+    // SAFETY: kernel copies at most 8 bytes from our own address space, returning -1 (EFAULT) if unmapped.
+    let n = unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) };
+    (n == word.bytes as isize).then(|| u64::from_le_bytes(value))
+}
+
+#[cfg(windows)]
 fn read(base: usize, word: &Word) -> Option<u64> {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut value = [0u8; 8];
-    // SAFETY: the kernel copies at most eight bytes into `value`, and fails
-    // where there is nothing to read.
     let ok = unsafe {
         ReadProcessMemory(
             GetCurrentProcess(),
