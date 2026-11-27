@@ -23,6 +23,22 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
+<<<<<<< SEARCH
+            // SAFETY: plain Win32 calls without preconditions.
+            unsafe {
+                if IsDebuggerPresent() != 0 {
+                    DebugBreak();
+                }
+            }
+            std::process::abort();
+=======
+            // SAFETY: raise SIGTRAP before aborting so debuggers catch it on Linux.
+            unsafe {
+                libc::raise(libc::SIGTRAP);
+            }
+            std::process::abort();
+>>>>>>> REPLACE
+
 /// What an unimplemented import does when called.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UnimplementedPolicy {
