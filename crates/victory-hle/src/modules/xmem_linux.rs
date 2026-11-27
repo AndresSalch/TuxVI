@@ -60,9 +60,6 @@ pub extern "win64" fn title_virtual_free(address: *mut c_void, size: usize, kind
     } else {
         state.allocs.iter().find(|&&(a, _)| a == address as usize).map_or(0, |(_, l)| *l)
     };
-    if (kind & 0x8000) != 0 {
-        title_memory_freed(address as usize, len);
-    }
     unsafe { munmap(address, len.max(PAGE)) };
     1
 }
@@ -91,11 +88,11 @@ pub extern "win64" fn XMemAllocatePhysicalPages(_flags: u64, count: *mut usize, 
         let page = state.next_page;
         state.next_page += 1;
         if let Some(free_page) = state.free_pages.pop() {
-            unsafe { pages.add(i).write(free_page); }
+            unsafe { pages.add(n - 1).write(free_page); }
         } else {
             let new_end = state.next_page;
             unsafe { ftruncate(fd, (new_end * PAGE) as off_t) };
-            unsafe { pages.add(i).write(page); }
+            unsafe { pages.add(n - 1).write(page); }
         }
         n -= 1;
     }
@@ -147,12 +144,11 @@ pub extern "win64" fn XMemMapPhysicalPagesScatter(addresses: *const *mut c_void,
 }
 
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
-    let fd = MEMFD.get_or_init(|| unsafe { memfd_create(b"victory-xmem\0".as_ptr() as *const i8, libc::MFD_CLOEXEC) });
-    for i in 0..len {
-        let addr = unsafe { mmap((to + i) as *mut c_void, 1, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, (from + i) as off_t) };
-        if addr.is_null() {
-            return false;
-        }
+    if to == 0 || from == 0 || len == 0 {
+        return false;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, len as usize);
     }
     true
 }
