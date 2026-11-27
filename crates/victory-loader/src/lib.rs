@@ -83,6 +83,7 @@ pub fn log_crashes_to(path: std::path::PathBuf) {
 
 #[cfg(not(windows))]
 pub fn log_crash(message: &str) {
+    use std::io::Write;
     if let Some(path) = CRASH_LOG.lock().unwrap().as_ref() {
         if let Ok(mut file) = std::fs::OpenOptions::new()
             .append(true)
