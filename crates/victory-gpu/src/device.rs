@@ -150,6 +150,11 @@ pub extern "system" fn create(
     if out.is_null() {
         return S_FALSE;
     }
+    #[cfg(not(windows))]
+    if let Err(e) = crate::vulkan::context() {
+        tracing::error!(error = %e, "failed to initialize Vulkan 1.3 device");
+        return E_INVALIDARG;
+    }
     if *iid == LEVEL_IIDS[8] {
         NEWER.store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -511,7 +516,7 @@ mod tests {
         assert_eq!(query_interface(device, &LEVEL_IIDS[4], &mut same), S_OK);
         assert_eq!(same, device);
         // A Device8 method we have not written fails without crashing.
-        let missing = slot::<extern "system" fn() -> HRESULT>(device, 0x3a0);
+        let missing = slot::<extern "system" fn() -> HRESULT>(device, 0x228);
         assert_eq!(missing(), E_NOTIMPL);
     }
 
@@ -544,7 +549,6 @@ mod tests {
         slot::<extern "system" fn(This) -> u32>(fence, 0x10)(fence);
     }
 
-    /// The host's: a fence's `GetDevice` for `ID3D12Device5`.
     #[cfg(windows)]
     #[test]
     fn the_hosts_children_hand_out_newer_device_levels() {
