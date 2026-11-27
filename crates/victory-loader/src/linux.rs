@@ -1,13 +1,11 @@
 use std::collections::HashSet;
-use std::ffi::{CString, c_void};
-use std::os::unix::ffi::OsStrExt;
+use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use anyhow::{Context, Result, bail};
-use libc::{mmap, munmap, mprotect, PROT_READ, PROT_WRITE, PROT_EXEC, MAP_PRIVATE, MAP_ANONYMOUS, MAP_FAILED};
-use victory_pe::{ImageInfo, ImportSymbol, ExportInfo};
+use victory_pe::{ImageInfo, ImportSymbol};
 
 use crate::thunks::{ImportSite, ThunkBlock, UnimplementedPolicy};
 use crate::{
@@ -15,19 +13,15 @@ use crate::{
     prepare,
 };
 
-/// A title image mapped into this process. A clone names the same mapping
-/// (no reference of its own): unload one copy only.
 #[derive(Debug, Clone)]
 pub struct LoadedImage {
-    pub(crate) base: usize,
-    pub(crate) size: usize,
-    pub(crate) path: PathBuf,
-    pub(crate) info: ImageInfo,
+    base: usize,
+    size: usize,
+    path: PathBuf,
+    info: ImageInfo,
 }
 
-// SAFETY: base is a process-wide address; using it from any thread is fine.
 unsafe impl Send for LoadedImage {}
-// SAFETY: as above; `LoadedImage` has no interior mutability.
 unsafe impl Sync for LoadedImage {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,7 +30,6 @@ pub struct MissingImport {
     pub symbol: String,
 }
 
-/// Outcome of [`LoadedImage::bind_imports`].
 #[derive(Debug, Default, Clone)]
 pub struct BindReport {
     pub hle: usize,
@@ -45,201 +38,198 @@ pub struct BindReport {
     pub missing: Vec<MissingImport>,
 }
 
+pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
+    victory_core::ensure_outside_repo(dir)?;
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let path = dir.join(prepared.file_name());
+    crate::publish::write_if_changed(&path, &prepared.bytes)
+        .with_context(|| format!("publishing {}", path.display()))?;
+
+    let size = (prepared.info.size_of_image as usize).max(4096).next_multiple_of(4096);
+    // SAFETY: reserving anonymous virtual memory for the PE32+ image span.
+    let ptr = unsafe {
+        libc::mmap(
+            prepared.info.image_base as *mut c_void,
+            size,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        bail!("mmap({}) failed: {}", path.display(), std::io::Error::last_os_error());
+    }
+    let base = ptr as usize;
+    if base != prepared.info.image_base as usize && !prepared.info.has_relocations {
+        // SAFETY: unmapping failed non-relocatable reservation.
+        unsafe { libc::munmap(ptr, size) };
+        bail!("image {} has no relocations and preferred base {:#x} was unavailable", path.display(), prepared.info.image_base);
+    }
+
+    let hdr_len = prepared.info.sections.iter().map(|s| s.file_offset as usize).min().unwrap_or(0x400).min(prepared.bytes.len()).min(size);
+    // SAFETY: `base..base+size` is freshly mapped and writable.
+    unsafe { std::ptr::copy_nonoverlapping(prepared.bytes.as_ptr(), base as *mut u8, hdr_len) };
+
+    for sec in &prepared.info.sections {
+        let src_off = sec.file_offset as usize;
+        let dst_off = sec.rva as usize;
+        let len = (sec.file_size as usize)
+            .min(prepared.bytes.len().saturating_sub(src_off))
+            .min(size.saturating_sub(dst_off));
+        if len > 0 {
+            // SAFETY: bounds checked against `prepared.bytes` and `size`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(prepared.bytes.as_ptr().add(src_off), (base + dst_off) as *mut u8, len);
+            }
+        }
+    }
+
+    let delta = (base as isize).wrapping_sub(prepared.info.image_base as isize);
+    if delta != 0 {
+        if let Some(reloc) = prepared.info.sections.iter().find(|s| s.name == ".reloc") {
+            let start = reloc.file_offset as usize;
+            let end = (start + reloc.file_size as usize).min(prepared.bytes.len());
+            let mut cur = &prepared.bytes[start..end];
+            while cur.len() >= 8 {
+                let page_rva = u32::from_le_bytes(cur[0..4].try_into().unwrap()) as usize;
+                let block_size = u32::from_le_bytes(cur[4..8].try_into().unwrap()) as usize;
+                if block_size < 8 || block_size > cur.len() { break; }
+                for chunk in cur[8..block_size].chunks_exact(2) {
+                    let entry = u16::from_le_bytes([chunk, chunk]);
+                    if (entry >> 12) == 10 {
+                        let target = (base + page_rva + (entry & 0x0FFF) as usize) as *mut u64;
+                        // SAFETY: target lies within mapped relocatable section.
+                        unsafe {
+                            let val = target.read_unaligned();
+                            target.write_unaligned((val as isize).wrapping_add(delta) as u64);
+                        }
+                    }
+                }
+                cur = &cur[block_size..];
+            }
+        }
+    }
+
+    for sec in &prepared.info.sections {
+        let span = (sec.virtual_size.max(sec.file_size) as usize).max(1);
+        let page_start = (base + sec.rva as usize) & !4095;
+        let page_end = (base + sec.rva as usize + span + 4095) & !4095;
+        let mut prot = libc::PROT_READ;
+        if (sec.characteristics & 0x8000_0000) != 0 { prot |= libc::PROT_WRITE; }
+        if (sec.characteristics & 0x2000_0000) != 0 { prot |= libc::PROT_EXEC; }
+        // SAFETY: page-aligned range inside mapped image.
+        unsafe { libc::mprotect(page_start as *mut c_void, page_end - page_start, prot) };
+    }
+
+    Ok(LoadedImage { base, size, path, info: prepared.info.clone() })
+}
+
+pub fn load_title_dlls(main: &ImageInfo, title_dir: &Path, cache_dir: &Path, wanted: &dyn Fn(&str) -> bool) -> Result<Vec<(String, LoadedImage)>> {
+    let mut loaded = Vec::new();
+    map_imports(main, (title_dir, cache_dir), wanted, &mut HashSet::new(), &mut loaded)?;
+    Ok(loaded)
+}
+
+pub fn load_title_dll(name: &str, title_dir: &Path, cache_dir: &Path, wanted: &dyn Fn(&str) -> bool) -> Result<Vec<(String, LoadedImage)>> {
+    let mut loaded = Vec::new();
+    map_dll(name, (title_dir, cache_dir), wanted, &mut HashSet::new(), &mut loaded)?;
+    Ok(loaded)
+}
+
+fn map_imports(info: &ImageInfo, dirs: (&Path, &Path), wanted: &dyn Fn(&str) -> bool, seen: &mut HashSet<String>, loaded: &mut Vec<(String, LoadedImage)>) -> Result<()> {
+    for m in info.imports.iter().chain(&info.delay_imports) {
+        map_dll(&m.dll, dirs, wanted, seen, loaded)?;
+    }
+    Ok(())
+}
+
+fn map_dll(name: &str, dirs: (&Path, &Path), wanted: &dyn Fn(&str) -> bool, seen: &mut HashSet<String>, loaded: &mut Vec<(String, LoadedImage)>) -> Result<()> {
+    let name = name.to_ascii_lowercase();
+    let path = dirs.0.join(&name);
+    if !seen.insert(name.clone()) || !wanted(&name) || !path.is_file() { return Ok(()); }
+    let original = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    let prepared = prepare(&original).with_context(|| format!("preparing {}", path.display()))?;
+    let image = load(&prepared, dirs.1).with_context(|| format!("loading {}", path.display()))?;
+    map_imports(&image.info, dirs, wanted, seen, loaded)?;
+    loaded.push((name, image));
+    Ok(())
+}
+
 pub struct WithTitleDlls<'a> {
     pub inner: &'a dyn ImportResolver,
     pub dlls: &'a [(String, LoadedImage)],
 }
 
-impl<'a> ImportResolver for WithTitleDlls<'a> {
+impl ImportResolver for WithTitleDlls<'_> {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
-        self.inner.resolve(dll, symbol)
+        let found = self.inner.resolve(dll, symbol);
+        if found != Resolution::Missing { return found; }
+        self.dlls.iter().find(|(n, _)| n.eq_ignore_ascii_case(dll))
+            .and_then(|(_, img)| img.export_symbol(symbol))
+            .map_or(Resolution::Missing, |address| Resolution::Found { address, provenance: Provenance::Title })
     }
-}
-
-mod crash_linux;
-pub use crash_linux::{locate, log_crash, log_crashes_to, note_title_output, report_crashes, save_on_crash};
-
-pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
-    victory_core::ensure_outside_repo(dir)?;
-    std::fs::create_dir_all(dir)?;
-    let path = dir.join(prepared.file_name());
-    crate::publish::write_if_changed(&path, &prepared.bytes)?;
-    let size = (prepared.info.size_of_image as usize).max(4096).next_multiple_of(4096);
-    let ptr = unsafe { libc::mmap(prepared.info.image_base as *mut c_void, size, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
-    if ptr == libc::MAP_FAILED {
-        bail!("mmap failed");
-    }
-    let base = ptr as usize;
-    if base != prepared.info.image_base as usize && !prepared.info.has_relocations {
-        unsafe { libc::munmap(ptr, size) };
-        bail!("no relocations");
-    }
-    let headers_end = prepared.info.sections.iter().map(|s| s.file_offset as usize).min().unwrap_or(0x400).min(prepared.bytes.len()).min(size);
-    unsafe {
-        libc::memcpy(ptr as *mut c_void, prepared.bytes.as_ptr() as *const c_void, headers_end);
-    }
-    for sec in prepared.info.sections.iter() {
-        let rva = sec.rva as usize;
-        let len = (sec.file_size as usize).min(prepared.bytes.len().saturating_sub(sec.file_offset as usize)).min(size.saturating_sub(rva as usize));
-        if len > 0 {
-            unsafe {
-                libc::memcpy((ptr as usize + rva) as *mut c_void, (prepared.bytes.as_ptr() as usize + sec.file_offset as usize) as *const c_void, len);
-            }
-        }
-    }
-    if let Some(reloc) = prepared.info.sections.iter().find(|s| s.name == ".reloc") {
-        let delta = (base as isize).wrapping_sub(prepared.info.image_base as isize);
-        if delta != 0 {
-            let data = &prepared.bytes[reloc.file_offset as usize..reloc.file_offset as usize + reloc.file_size as usize];
-            for &entry in data.chunks(8) {
-                let offset = u64::from_le_bytes(entry);
-                if offset != 0 {
-                    let addr = (base as u64 + offset) as usize;
-                    let value = unsafe { *(addr as *const u64) };
-                    let new_value = value.wrapping_add(delta as u64);
-                    unsafe { *(addr as *mut u64) = new_value };
-                }
-            }
-        }
-    }
-    for sec in prepared.info.sections.iter() {
-        let prot = if (sec.characteristics & 0x8000_0000) != 0 {
-            libc::PROT_READ | libc::PROT_WRITE
-        } else if (sec.characteristics & 0x2000_0000) != 0 {
-            libc::PROT_READ | libc::PROT_EXEC
-        } else {
-            libc::PROT_READ
-        };
-        let page_start = (base + sec.virtual_address as usize) & !(4095);
-        let page_len = (sec.virtual_size as usize).max(4096).next_multiple_of(4096);
-        unsafe {
-            mprotect(page_start as *mut c_void, page_len, prot);
-        }
-    }
-    Ok(LoadedImage {
-        base,
-        size,
-        path,
-        info: prepared.info.clone(),
-    })
-}
-
-pub fn load_title_dlls(title_dir: &Path, resolver: &dyn ImportResolver) -> Result<Vec<LoadedImage>> {
-    let mut dlls = Vec::new();
-    let mut visited = HashSet::new();
-    load_title_dll(title_dir, resolver, &mut dlls, &mut visited)?;
-    Ok(dlls)
-}
-
-fn load_title_dll(
-    dir: &Path,
-    resolver: &dyn ImportResolver,
-    dlls: &mut Vec<LoadedImage>,
-    visited: &mut HashSet<String>,
-) -> Result<()> {
-    if visited.contains(dir.to_str().unwrap()) {
-        return Ok(());
-    }
-    visited.insert(dir.to_str().unwrap().to_owned());
-    let mut entries = std::fs::read_dir(dir)?;
-    while let Some(entry) = entries.next() {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_dir() {
-            load_title_dll(&path, resolver, dlls, visited)?;
-        } else if path.extension().and_then(|ext| ext.to_str()) == Some("dll") {
-            let prepared = prepare(&path)?;
-            let dll = load(&prepared, dir)?;
-            dlls.push(dll);
-        }
-    }
-    Ok(())
 }
 
 impl LoadedImage {
-    pub fn base(&self) -> usize {
-        self.base
-    }
+    pub fn base(&self) -> usize { self.base }
+    pub fn info(&self) -> &ImageInfo { &self.info }
 
-    /// Parsed from the original image (imports, entry point, TLS callbacks).
-    pub fn info(&self) -> &ImageInfo {
-        &self.info
-    }
-
-    /// Address of an export of the image, if it has one by that name.
     pub fn export(&self, name: &str) -> Option<usize> {
-        self.info.exports.iter().find(|exp| exp.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name))).map(|exp| self.base + exp.rva.unwrap() as usize)
+        self.info.exports.iter()
+            .find(|e| e.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name)))
+            .and_then(|e| e.rva.map(|rva| self.base + rva as usize))
     }
 
-    /// Address of an export, by name or ordinal.
     pub fn export_symbol(&self, symbol: &ImportSymbol) -> Option<usize> {
         match symbol {
             ImportSymbol::Name { name, .. } => self.export(name),
-            ImportSymbol::Ordinal(o) => self.info.exports.iter().find(|exp| exp.ordinal == *o).map(|exp| self.base + exp.rva.unwrap() as usize),
+            ImportSymbol::Ordinal(o) => self.info.exports.iter()
+                .find(|e| e.ordinal == *o)
+                .and_then(|e| e.rva.map(|rva| self.base + rva as usize)),
         }
     }
 
-    /// Fills every IAT slot of the image.
-    ///
-    /// Each import goes to `resolver`; whatever it cannot resolve gets an
-    /// unimplemented-import stub that behaves according to `policy`.
     pub fn bind_imports(&self, resolver: &dyn ImportResolver, policy: UnimplementedPolicy) -> Result<BindReport> {
         let mut report = BindReport::default();
-        let mut slots: Vec<(u32, usize)> = Vec::with_capacity(self.info.import_count());
-        let mut unresolved: Vec<(u32, &str, &ImportSymbol)> = Vec::new();
-
-        for module in self.info.imports.iter().chain(&self.info.delay_imports) {
-            for entry in &module.entries {
-                match resolver.resolve(&module.dll, &entry.symbol) {
-                    Resolution::Found {
-                        address,
-                        provenance,
-                    } => {
+        let mut slots = Vec::with_capacity(self.info.import_count());
+        let mut unresolved = Vec::new();
+        for m in self.info.imports.iter().chain(&self.info.delay_imports) {
+            for e in &m.entries {
+                match resolver.resolve(&m.dll, &e.symbol) {
+                    Resolution::Found { address, provenance } => {
                         match provenance {
                             Provenance::Hle => report.hle += 1,
                             Provenance::Host => report.host += 1,
                             Provenance::Title => report.title += 1,
                         }
-                        slots.push((entry.iat_slot_rva, address));
+                        slots.push((e.iat_slot_rva, address));
                     }
-                    Resolution::Missing => {
-                        unresolved.push((entry.iat_slot_rva, &module.dll, &entry.symbol));
-                    }
+                    Resolution::Missing => unresolved.push((e.iat_slot_rva, &m.dll, &e.symbol)),
                 }
             }
         }
-
         if !unresolved.is_empty() {
             let mut block = ThunkBlock::new(unresolved.len())?;
             for (slot, dll, symbol) in unresolved {
                 let site: &'static ImportSite = Box::leak(Box::new(ImportSite {
-                    dll: dll.to_owned(),
-                    symbol: symbol.to_string(),
-                    policy,
-                    calls: AtomicU64::new(0),
+                    dll: dll.to_owned(), symbol: symbol.to_string(), policy, calls: AtomicU64::new(0),
                 }));
                 slots.push((slot, block.emit(site)?));
-                report.missing.push(MissingImport {
-                    dll: site.dll.clone(),
-                    symbol: site.symbol.clone(),
-                });
+                report.missing.push(MissingImport { dll: site.dll.clone(), symbol: site.symbol.clone() });
             }
             block.seal()?;
         }
-
         self.write_slots(&slots)?;
         Ok(report)
     }
 
-    /// Protects and restores each slot on its own: import tables can sit in
-    /// sections with different protections (delay-load tables in `.didat`).
     fn write_slots(&self, slots: &[(u32, usize)]) -> Result<()> {
         for &(rva, address) in slots {
             let slot = (self.base + rva as usize) as *mut u64;
+            // SAFETY: target lies within mapped image.
             unsafe {
-                mprotect(slot as *mut c_void, 4096, PROT_READ | PROT_WRITE);
-                slot.write_volatile(address as u64);
-                mprotect(slot as *mut c_void, 4096, PROT_READ);
+                slot.write_unaligned(address as u64);
             }
         }
         Ok(())
