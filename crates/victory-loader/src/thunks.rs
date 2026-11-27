@@ -62,9 +62,7 @@ extern "win64" fn unimplemented_import(site: &'static ImportSite) -> u64 {
             crate::log_crash(&text);
             // SAFETY: plain Win32 calls without preconditions.
             unsafe {
-                if IsDebuggerPresent() != 0 {
-                    DebugBreak();
-                }
+                libc::raise(libc::SIGTRAP);
             }
             std::process::abort();
         }
@@ -122,7 +120,6 @@ impl ThunkBlock {
     /// Makes the block read+execute. The block is intentionally leaked:
     /// title code may hold these addresses for the life of the process.
     pub(crate) fn seal(self) -> Result<()> {
-        let mut old = 0;
         // SAFETY: `base..base+len` is the allocation made in `new`.
         let ok = unsafe { libc::mprotect(self.base.cast(), self.len, libc::PROT_READ | libc::PROT_EXEC) };
         if ok != 0 {

@@ -66,7 +66,7 @@ pub fn report_crashes() {
         log_crash(&log);
     }
 
-    let mut sa: libc::sigaction = std::mem::zeroed();
+    let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
     unsafe {
         sigemptyset(&mut sa.sa_mask);
         sa.sa_sigaction = crash_handler as *const () as usize;
