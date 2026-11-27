@@ -50,7 +50,7 @@ pub fn unimplemented_call_count() -> u64 {
     UNIMPLEMENTED_CALLS.load(Ordering::Relaxed)
 }
 
-extern "system" fn unimplemented_import(site: &'static ImportSite) -> u64 {
+extern "win64" fn unimplemented_import(site: &'static ImportSite) -> u64 {
     UNIMPLEMENTED_CALLS.fetch_add(1, Ordering::Relaxed);
     let previous = site.calls.fetch_add(1, Ordering::Relaxed);
     match site.policy {
@@ -93,16 +93,11 @@ impl ThunkBlock {
         let len = (count.max(1) * THUNK_SIZE).next_multiple_of(4096);
         // SAFETY: fresh anonymous allocation; no existing memory is touched.
         let base = unsafe {
-            VirtualAlloc(
-                std::ptr::null(),
-                len,
-                MEM_COMMIT | MEM_RESERVE,
-                PAGE_READWRITE,
-            )
+            libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0)
         } as *mut u8;
-        if base.is_null() {
+        if base == libc::MAP_FAILED {
             bail!(
-                "VirtualAlloc for import stubs failed: {}",
+                "mmap for import stubs failed: {}",
                 std::io::Error::last_os_error()
             );
         }
@@ -118,7 +113,7 @@ impl ThunkBlock {
         code[0..2].copy_from_slice(&[0x48, 0xB9]);
         code[2..10].copy_from_slice(&(site as *const ImportSite as u64).to_le_bytes());
         code[10..12].copy_from_slice(&[0x48, 0xB8]);
-        let handler = unimplemented_import as extern "system" fn(&'static ImportSite) -> u64;
+        let handler = unimplemented_import as extern "win64" fn(&'static ImportSite) -> u64;
         code[12..20].copy_from_slice(&(handler as *const () as u64).to_le_bytes());
         code[20..22].copy_from_slice(&[0xFF, 0xE0]);
         // SAFETY: `used + THUNK_SIZE <= len`, and the block is still writable.
@@ -136,15 +131,13 @@ impl ThunkBlock {
     pub(crate) fn seal(self) -> Result<()> {
         let mut old = 0;
         // SAFETY: `base..base+len` is the allocation made in `new`.
-        let ok = unsafe { VirtualProtect(self.base as _, self.len, PAGE_EXECUTE_READ, &mut old) };
-        if ok == 0 {
+        let ok = unsafe { libc::mprotect(self.base.cast(), self.len, libc::PROT_READ | libc::PROT_EXEC) };
+        if ok != 0 {
             bail!(
-                "VirtualProtect for import stubs failed: {}",
+                "mprotect for import stubs failed: {}",
                 std::io::Error::last_os_error()
             );
         }
-        // SAFETY: flushing our own process's instruction cache for our own block.
-        unsafe { FlushInstructionCache(GetCurrentProcess(), self.base as _, self.len) };
         Ok(())
     }
 }
