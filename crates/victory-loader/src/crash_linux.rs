@@ -49,7 +49,7 @@ pub fn locate(address: usize) -> String {
 pub fn report_crashes() {
     unsafe extern "C" fn crash_handler(signum: c_int, info: *mut siginfo_t, context: *mut ucontext_t) {
         let address = if signum == libc::SIGSEGV {
-            (*info).si_addr as usize
+            (*info).si_addr() as usize
         } else {
             (*context).uc_mcontext.gregs[libc::REG_RIP as usize] as usize
         };
@@ -66,16 +66,10 @@ pub fn report_crashes() {
         log_crash(&log);
     }
 
-    let mut sa = sigaction {
-        sa_flags: SA_SIGINFO,
-        sa_sigaction: crash_handler as usize,
-        sa_mask: sigset_t::default(),
-        sa_user_handler: null_mut(),
-        sa_restorer: null_mut(),
-    };
-
-    sigemptyset(&mut sa.sa_mask);
-    sigfillset(&mut sa.sa_mask);
+    let mut sa: libc::sigaction = std::mem::zeroed();
+    libc::sigemptyset(&mut sa.sa_mask);
+    sa.sa_sigaction = crash_handler as *const () as usize;
+    sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
 
     unsafe {
         sigaction(libc::SIGSEGV, &sa, null_mut());
