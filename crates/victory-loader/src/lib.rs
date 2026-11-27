@@ -40,7 +40,6 @@ mod stacks;
 mod threads;
 #[cfg(windows)]
 pub mod thunks;
-#[cfg(windows)]
 pub use thunks::{UnimplementedPolicy, unimplemented_call_count};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use crash::save_on_crash;
@@ -58,34 +57,12 @@ pub use windows::{
 };
 
 #[cfg(not(windows))]
+pub mod crash_linux;
+
+#[cfg(not(windows))]
 pub use crash_linux::{locate, log_crash, log_crashes_to, report_crashes, save_on_crash};
 
 /// `DLL_PROCESS_ATTACH`, for TLS callbacks.
 pub const DLL_PROCESS_ATTACH: u32 = 1;
 /// `DLL_PROCESS_DETACH`.
 pub const DLL_PROCESS_DETACH: u32 = 0;
-
-#[cfg(not(windows))]
-static CRASH_LOG: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
-
-#[cfg(not(windows))]
-pub fn log_crashes_to(path: std::path::PathBuf) {
-    *CRASH_LOG.lock().unwrap() = Some(path);
-}
-
-#[cfg(not(windows))]
-pub fn log_crash(message: &str) {
-    use std::io::Write;
-    if let Some(path) = CRASH_LOG.lock().unwrap().as_ref() {
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(path)
-        {
-            if let Err(e) = writeln!(file, "{}", message) {
-                eprintln!("Failed to write to crash log: {}", e);
-            }
-        }
-    }
-    eprintln!("{}", message);
-}
