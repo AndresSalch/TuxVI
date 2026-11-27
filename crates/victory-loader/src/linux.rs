@@ -8,7 +8,6 @@ use std::sync::atomic::AtomicU64;
 use anyhow::{Context, Result, bail};
 use libc::{mmap, munmap, mprotect, PROT_READ, PROT_WRITE, PROT_EXEC, MAP_PRIVATE, MAP_ANONYMOUS, MAP_FAILED};
 use victory_pe::{ImageInfo, ImportSymbol, ExportInfo};
-use crate::publish::write_if_changed;
 
 use crate::thunks::{ImportSite, ThunkBlock, UnimplementedPolicy};
 use crate::{
@@ -84,7 +83,7 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     }
 
     for sec in &prepared.info.sections {
-        let len = sec.file_size.min(bytes.len()).min(size - sec.rva as usize);
+        let len = (sec.file_size as usize).min(bytes.len()).min(size - sec.rva as usize);
         unsafe {
             std::ptr::copy_nonoverlapping(
                 bytes.as_ptr().add(sec.file_offset as usize),
@@ -95,26 +94,28 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     }
 
     if let Some(delta) = (base as isize).wrapping_sub(prepared.info.image_base as isize) {
-        if let Some(sec) = prepared.info.sections.iter().find(|s| s.name == ".reloc") {
-            let mut page_rva = sec.rva;
-            let mut block_size = 0;
-            let mut offset = 0;
-            while page_rva < sec.size {
-                if offset == 0 {
-                    let block = &prepared.bytes[page_rva as usize..];
-                    page_rva += 8;
-                    block_size = u32::from_le_bytes([block[0], block[1], block[2], block[3]]);
-                    offset = 4;
+        if let Some(reloc_sec) = prepared.info.sections.iter().find(|s| s.name == ".reloc") {
+            let start = reloc_sec.file_offset as usize;
+            let end = (start + reloc_sec.file_size as usize).min(prepared.bytes.len());
+            let mut cursor = &prepared.bytes[start..end];
+            while cursor.len() >= 8 {
+                let page_rva = u32::from_le_bytes(cursor[0..4].try_into().unwrap()) as usize;
+                let block_size = u32::from_le_bytes(cursor[4..8].try_into().unwrap()) as usize;
+                if block_size < 8 || block_size > cursor.len() {
+                    break;
                 }
-                let entry = u16::from_le_bytes([block[offset], block[offset + 1]]);
-                offset += 2;
-                if entry >> 12 == 10 {
-                    let rva = page_rva + (entry & 0x0FFF) as u32;
-                    let addr = (base + rva as usize) as *mut u64;
-                    unsafe {
-                        *addr = (*addr as isize).wrapping_add(delta) as u64;
+                for chunk in cursor[8..block_size].chunks_exact(2) {
+                    let entry = u16::from_le_bytes([chunk[0], chunk[1]]);
+                    if (entry >> 12) == 10 {
+                        let offset = (entry & 0x0FFF) as usize;
+                        let target = (base + page_rva + offset) as *mut u64;
+                        unsafe {
+                            let val = target.read_unaligned();
+                            target.write_unaligned((val as isize).wrapping_add(delta) as u64);
+                        }
                     }
                 }
+                cursor = &cursor[block_size..];
             }
         }
     }
