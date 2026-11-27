@@ -41,7 +41,7 @@ mod threads;
 #[cfg(windows)]
 mod thunks;
 #[cfg(windows)]
-mod tls;
+pub mod tls;
 #[cfg(windows)]
 pub mod write_sites;
 #[cfg(windows)]
@@ -72,3 +72,27 @@ pub use windows::{
 pub const DLL_PROCESS_ATTACH: u32 = 1;
 /// `DLL_PROCESS_DETACH`.
 pub const DLL_PROCESS_DETACH: u32 = 0;
+
+#[cfg(not(windows))]
+static CRASH_LOG: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+#[cfg(not(windows))]
+pub fn log_crashes_to(path: std::path::PathBuf) {
+    *CRASH_LOG.lock().unwrap() = Some(path);
+}
+
+#[cfg(not(windows))]
+pub fn log_crash(message: &str) {
+    if let Some(path) = CRASH_LOG.lock().unwrap().as_ref() {
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)
+        {
+            if let Err(e) = writeln!(file, "{}", message) {
+                eprintln!("Failed to write to crash log: {}", e);
+            }
+        }
+    }
+    eprintln!("{}", message);
+}
