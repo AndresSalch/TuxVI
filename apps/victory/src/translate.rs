@@ -9,8 +9,40 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Result;
+#[cfg(windows)]
 use victory_shader::emit::host::{self, Host};
-use victory_shader::emit::{self, validator::Validator};
+use victory_shader::emit;
+#[cfg(windows)]
+use victory_shader::emit::validator::Validator;
+#[cfg(not(windows))]
+mod host {
+    use super::emit::HostShader;
+    pub struct Host;
+    impl Host {
+        pub fn new(_debug: bool) -> Result<Self, &'static str> { Ok(Self) }
+        pub fn adapter_name(&self) -> Option<&'static str> { Some("Linux Vulkan/NVIDIA (Wave32)") }
+        pub fn translation_caps(&self) -> Option<(u32, bool)> { Some((32, false)) }
+        pub fn pipeline(&self, _vs: &HostShader, _ps: &HostShader) -> Result<(), &'static str> { Err("D3D12 host pipeline check unavailable on Linux") }
+        pub fn compute_pipeline(&self, _cs: &HostShader) -> Result<(), &'static str> { Err("D3D12 host pipeline check unavailable on Linux") }
+        pub fn mesh_pipeline(&self, _ms: &HostShader, _ps: &HostShader) -> Result<(), &'static str> { Err("D3D12 host pipeline check unavailable on Linux") }
+    }
+    pub fn stub_ps() -> HostShader { unreachable!() }
+    pub fn stub_vs(_ps: &HostShader) -> Result<HostShader, &'static str> { Err("D3D12 host pipeline check unavailable on Linux") }
+}
+#[cfg(not(windows))]
+use host::Host;
+#[cfg(not(windows))]
+mod validator {
+    use std::path::{Path, PathBuf};
+    pub struct Validator;
+    impl Validator {
+        pub fn default_path() -> Option<PathBuf> { None }
+        pub fn load(_path: Option<&Path>) -> Result<Self, &'static str> { Err("dxil.dll validator unavailable on Linux") }
+        pub fn validate(&mut self, _dxil: &mut Vec<u8>) -> Result<(), &'static str> { Ok(()) }
+    }
+}
+#[cfg(not(windows))]
+use validator::Validator;
 use victory_shader::structure::{self, Atom, LaneExit};
 use victory_shader::{
     Container, FourCC, HwStage, NativeProgram, RootType, ShaderError, ir, native_programs,
