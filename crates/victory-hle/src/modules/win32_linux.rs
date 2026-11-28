@@ -1253,6 +1253,9 @@ HleExport { name: "LocalFree", address: LocalFree as *const () as usize },
 HleExport { name: "CreateThreadpoolWork", address: CreateThreadpoolWork as *const () as usize },
 HleExport { name: "SubmitThreadpoolWork", address: SubmitThreadpoolWork as *const () as usize },
 HleExport { name: "CloseThreadpoolWork", address: CloseThreadpoolWork as *const () as usize },
+HleExport { name: "CreateFile2", address: CreateFile2 as *const () as usize },
+HleExport { name: "GetFileTime", address: GetFileTime as *const () as usize },
+HleExport { name: "FileTimeToLocalFileTime", address: FileTimeToLocalFileTime as *const () as usize },
 HleExport { name: "GetCPInfo", address: GetCPInfo as *const () as usize },
 HleExport { name: "VirtualAlloc", address: VirtualAlloc as *const () as usize },
 HleExport { name: "VirtualFree", address: VirtualFree as *const () as usize },
@@ -1471,3 +1474,9 @@ HleExport { name: "freeaddrinfo", address: winhttp_zero as *const () as usize },
 ],
 }
 }
+
+#[repr(C)] pub struct FileTime { pub lo: u32, pub hi: u32 }
+pub extern "win64" fn GetFileTime(_h: isize, c: *mut FileTime, a: *mut FileTime, w: *mut FileTime) -> i32 { let ft = FileTime { lo: 0x80000000, hi: 0x01db0000 }; unsafe { if !c.is_null() { *c = FileTime { ..ft }; } if !a.is_null() { *a = FileTime { ..ft }; } if !w.is_null() { *w = ft; } } 1 }
+pub extern "win64" fn FileTimeToLocalFileTime(src: *const FileTime, dst: *mut FileTime) -> i32 { if !src.is_null() && !dst.is_null() { unsafe { *dst = FileTime { lo: (*src).lo, hi: (*src).hi }; } } 1 }
+#[repr(C)] pub struct CreateFile2Ext { pub sz: u32, pub attr: u32, pub flags: u32, pub qos: u32, pub sec: *mut c_void, pub tmpl: isize }
+pub extern "win64" fn CreateFile2(name: *const u16, access: u32, share: u32, disp: u32, ext: *const CreateFile2Ext) -> isize { let (fl, tmpl) = unsafe { ext.as_ref() }.map(|e| (e.attr | e.flags, e.tmpl)).unwrap_or((0, 0)); CreateFileW(name, access, share, std::ptr::null_mut(), disp, fl, tmpl) }

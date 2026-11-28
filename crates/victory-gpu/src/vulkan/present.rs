@@ -30,7 +30,7 @@ impl ApplicationHandler for PresenterApp {
         if self.window.is_some() {
             return;
         }
-        let attrs = WindowAttributes::default().with_title("TuxIV");
+        let attrs = WindowAttributes::default().with_title("TuxVI");
         let Ok(win) = event_loop.create_window(attrs) else { return };
         let Ok(vk) = super::context() else { return };
         let Ok(dh) = win.display_handle() else { return };

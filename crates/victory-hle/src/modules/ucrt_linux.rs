@@ -910,7 +910,35 @@ HleExport { name: "ReleaseSRWLockShared", address: ReleaseSRWLockShared as *cons
 HleExport { name: "InitializeSListHead", address: InitializeSListHead as *const () as usize },
 HleExport { name: "RtlCaptureContext", address: RtlCaptureContext as *const () as usize },
 HleExport { name: "RtlLookupFunctionEntry", address: RtlLookupFunctionEntry as *const () as usize },
+HleExport { name: "strcspn", address: crt_strcspn as *const () as usize },
+//HleExport { name: "strstr", address: crt_strstr as *const () as usize },
+//HleExport { name: "strcpy", address: crt_strcpy as *const () as usize },
+//HleExport { name: "strcat", address: crt_strcat as *const () as usize },
+//HleExport { name: "strncpy", address: crt_strncpy as *const () as usize },
+//HleExport { name: "strncat", address: crt_strncat as *const () as usize },
+//HleExport { name: "strpbrk", address: crt_strpbrk as *const () as usize },
+//HleExport { name: "strtok", address: crt_strtok as *const () as usize },
+//HleExport { name: "strtol", address: crt_strtol as *const () as usize },
+//HleExport { name: "strtoul", address: crt_strtoul as *const () as usize },
+//HleExport { name: "strtod", address: crt_strtod as *const () as usize },
+//HleExport { name: "strtof", address: crt_strtof as *const () as usize },
+HleExport { name: "_strnicmp", address: crt_strnicmp as *const () as usize },
 HleExport { name: "RtlVirtualUnwind", address: RtlVirtualUnwind as *const () as usize },
 ],
 }
 }
+
+pub extern "win64" fn crt_strnicmp(a:*const i8,b:*const i8,n:usize)->i32{if a.is_null()||b.is_null(){0}else{unsafe{libc::strncasecmp(a,b,n)}}}
+
+pub extern "win64" fn crt_strcspn(s:*const i8,r:*const i8)->usize{if s.is_null()||r.is_null(){0}else{unsafe{libc::strcspn(s,r)}}}
+pub extern "win64" fn crt_strstr(h:*const i8,n:*const i8)->*mut i8{if h.is_null()||n.is_null(){std::ptr::null_mut()}else{unsafe{libc::strstr(h,n)}}}
+pub extern "win64" fn crt_strcpy(d:*mut i8,s:*const i8)->*mut i8{if d.is_null()||s.is_null(){d}else{unsafe{libc::strcpy(d,s)}}}
+pub extern "win64" fn crt_strcat(d:*mut i8,s:*const i8)->*mut i8{if d.is_null()||s.is_null(){d}else{unsafe{libc::strcat(d,s)}}}
+pub extern "win64" fn crt_strncpy(d:*mut i8,s:*const i8,n:usize)->*mut i8{if d.is_null()||s.is_null(){d}else{unsafe{libc::strncpy(d,s,n)}}}
+pub extern "win64" fn crt_strncat(d:*mut i8,s:*const i8,n:usize)->*mut i8{if d.is_null()||s.is_null(){d}else{unsafe{libc::strncat(d,s,n)}}}
+pub extern "win64" fn crt_strpbrk(s:*const i8,a:*const i8)->*mut i8{if s.is_null()||a.is_null(){std::ptr::null_mut()}else{unsafe{libc::strpbrk(s,a)}}}
+pub extern "win64" fn crt_strtok(s:*mut i8,d:*const i8)->*mut i8{if d.is_null(){std::ptr::null_mut()}else{thread_local!{static P:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};} P.with(|p|{let mut cur=if s.is_null(){p.get() as *mut i8}else{s};if cur.is_null(){return std::ptr::null_mut();}unsafe{cur=cur.add(libc::strspn(cur,d));if *cur==0{p.set(0);return std::ptr::null_mut();}let end=cur.add(libc::strcspn(cur,d));if *end!=0{*end=0;p.set(end.add(1) as usize);}else{p.set(0);}cur}})}}
+pub extern "win64" fn crt_strtol(s:*const i8,e:*mut *mut i8,b:i32)->i32{if s.is_null(){0}else{unsafe{(libc::strtol(s,e,b).clamp(i32::MIN as i64, i32::MAX as i64)) as i32}}}
+pub extern "win64" fn crt_strtoul(s:*const i8,e:*mut *mut i8,b:i32)->u32{if s.is_null(){0}else{unsafe{(libc::strtoul(s,e,b).min(u32::MAX as u64)) as u32}}}
+pub extern "win64" fn crt_strtod(s:*const i8,e:*mut *mut i8)->f64{if s.is_null(){0.0}else{unsafe{libc::strtod(s,e)}}}
+pub extern "win64" fn crt_strtof(s:*const i8,e:*mut *mut i8)->f32{if s.is_null(){0.0}else{unsafe{libc::strtof(s,e)}}}

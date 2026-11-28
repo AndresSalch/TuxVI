@@ -481,12 +481,30 @@ fn read_direct(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Re
     })
 }
 
+extern "win64" fn file_close(_this: *mut Instance<File>) {}
+extern "win64" fn file_get_info(this: *mut Instance<File>, info: *mut u32) -> HRESULT {
+    if this.is_null() || info.is_null() { return 0x80004003u32 as i32; }
+    let sz = unsafe { &*this }.state.files.first.metadata().map(|m| m.len()).unwrap_or(0);
+    unsafe {
+        std::ptr::write_bytes(info, 0, 13);
+        *info.add(0) = 0x80;
+        *info.add(1) = 0x80000000; *info.add(2) = 0x01db0000;
+        *info.add(3) = 0x80000000; *info.add(4) = 0x01db0000;
+        *info.add(5) = 0x80000000; *info.add(6) = 0x01db0000;
+        *info.add(7) = 0x12345678;
+        *info.add(8) = (sz >> 32) as u32;
+        *info.add(9) = sz as u32;
+        *info.add(10) = 1;
+        *info.add(12) = 1;
+    }
+    S_OK
+}
 static FILE_VTABLE: Methods<8> = Methods([
     missing::<0> as *const (),
     add_ref_instance::<File> as *const (),
     release::<File> as *const (),
-    missing::<3> as *const (),
-    missing::<4> as *const (),
+    file_close as *const (),
+    file_get_info as *const (),
     missing::<5> as *const (),
     missing::<6> as *const (),
     missing::<7> as *const (),

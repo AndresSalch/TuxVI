@@ -107,7 +107,7 @@ pub fn run(
     let title_dir = exe.parent().unwrap_or(Path::new("."));
     // A missing manifest leaves id 0 and no storage quota.
     let manifest =
-        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+        std::fs::read_to_string(if title_dir.join("MicrosoftGame.Config").exists() { title_dir.join("MicrosoftGame.Config") } else { title_dir.join("MicrosoftGame.config") }).unwrap_or_default();
     let title = victory_hle::runtime::Title::from_manifest(&manifest);
     let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
     println!(

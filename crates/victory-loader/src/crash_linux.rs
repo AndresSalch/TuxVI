@@ -4,7 +4,7 @@ use std::sync::Mutex;
 static CRASH_LOG: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 
 pub fn log_crashes_to(path: std::path::PathBuf) {
-    *CRASH_LOG.lock().unwrap() = Some(path);
+    *CRASH_LOG.lock().unwrap() = Some(path); install_crash_handler();
 }
 
 pub fn log_crash(message: &str) {
@@ -39,7 +39,7 @@ pub fn locate(address: usize) -> String {
 pub fn install_crash_handler() {
     extern "C" fn crash_handler(signum: c_int, info: *mut siginfo_t, ucontext: *mut c_void) {
         let context = ucontext as *mut ucontext_t;
-        let rip0 = unsafe { (*context).uc_mcontext.gregs[libc::REG_RIP as usize] as usize };
+        let rip0 = unsafe { (*context).uc_mcontext.gregs[libc::REG_RIP as usize] as usize }; if signum == libc::SIGTRAP { return; }
         if signum == libc::SIGTRAP { return; }
         if signum == libc::SIGSEGV && rip0 == 0x145647177 {
             let addr = unsafe { (*info).si_addr() as usize };

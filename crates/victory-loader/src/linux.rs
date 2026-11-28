@@ -249,8 +249,21 @@ impl LoadedImage {
         }
         unsafe {
             let teb = mem as *mut u8;
-            *(teb.add(0x08) as *mut usize) = teb as usize + teb_size;
-            *(teb.add(0x10) as *mut usize) = teb as usize;
+            let mut attr: libc::pthread_attr_t = std::mem::zeroed();
+            let mut s_addr = std::ptr::null_mut();
+            let mut s_size = 0usize;
+            if libc::pthread_getattr_np(libc::pthread_self(), &mut attr) == 0
+                && libc::pthread_attr_getstack(&attr, &mut s_addr, &mut s_size) == 0
+                && !s_addr.is_null() && s_size > 0
+            {
+                *(teb.add(0x08) as *mut usize) = s_addr as usize + s_size;
+                *(teb.add(0x10) as *mut usize) = s_addr as usize;
+            } else {
+                let sp = &attr as *const _ as usize;
+                *(teb.add(0x08) as *mut usize) = (sp + 0x100000) & !0xfff;
+                *(teb.add(0x10) as *mut usize) = sp.saturating_sub(0x800000) & !0xfff;
+            }
+            libc::pthread_attr_destroy(&mut attr);
             *(teb.add(0x30) as *mut usize) = teb as usize;
             let tls_array = teb.add(0x1000);
             *(teb.add(0x58) as *mut usize) = tls_array as usize;
@@ -386,7 +399,7 @@ impl LoadedImage {
     }
 
     pub unsafe fn spawn_main(self: Arc<Self>, dlls: Vec<(String, LoadedImage)>) -> Result<std::thread::JoinHandle<Result<u32>>> {
-        let stack = (self.info.stack_reserve as usize).max(1 << 20);
+        let stack = (self.info.stack_reserve as usize).max(32 << 20);
         std::thread::Builder::new().name("title-main".into()).stack_size(stack).spawn(move || {
             Self::init_thread_teb(self.base);
             for (name, dll) in &dlls {
