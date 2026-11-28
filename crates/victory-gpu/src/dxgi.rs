@@ -69,12 +69,26 @@ const FACTORY_IIDS: [Iid; 3] = [
         [0x87, 0xb0, 0x36, 0x30, 0xfa, 0x36, 0xa6, 0xd0],
     ),
 ];
-const OUTPUT_IIDS: [Iid; 1] = [guid(
-    0xae02eedb,
-    0xc735,
-    0x4690,
-    [0x8d, 0x52, 0x5a, 0x8d, 0xc2, 0x02, 0x13, 0xaa],
-)];
+const OUTPUT_IIDS: [Iid; 3] = [
+    guid(
+        0xae02eedb,
+        0xc735,
+        0x4690,
+        [0x8d, 0x52, 0x5a, 0x8d, 0xc2, 0x02, 0x13, 0xaa],
+    ),
+    guid(
+        0x00cddea8,
+        0x939b,
+        0x4b83,
+        [0xa3, 0x40, 0xa6, 0x85, 0x22, 0x66, 0x66, 0xcc],
+    ),
+    guid(
+        0x068346e8,
+        0xaaec,
+        0x4b84,
+        [0xad, 0xd7, 0x13, 0x7f, 0x51, 0x3f, 0x77, 0xa1],
+    ),
+];
 
 static DEVICE: Object = Object::new(&DEVICE_FUNCTIONS);
 static ADAPTER_OBJECT: Object = Object::new(&ADAPTER_FUNCTIONS);
@@ -276,7 +290,7 @@ extern "win64" fn modes(
         width,
         height,
         refresh: [60, 1],
-        format: 0,
+        format: if _format != 0 { _format } else { 28 },
         scanlines: 1, // progressive
         scaling: 0,
         flags: 0,
@@ -287,10 +301,125 @@ extern "win64" fn modes(
 }
 
 /// IUnknown 3, object 4, output 15 (12 as on PC, then 3 console ones).
+#[repr(C)]
+struct OutputDesc {
+    device_name: [u16; 32],
+    desktop_coordinates: [i32; 4],
+    attached_to_desktop: i32,
+    rotation: u32,
+    monitor: usize,
+}
+
+#[repr(C)]
+struct Mode1 {
+    width: u32,
+    height: u32,
+    refresh: [u32; 2],
+    format: u32,
+    scanlines: u32,
+    scaling: u32,
+    flags: u32,
+    stereo: i32,
+}
+
+extern "win64" fn output_desc(_: This, out: *mut OutputDesc) -> HRESULT {
+    let Some(out) = (unsafe { out.as_mut() }) else {
+        return E_INVALIDARG;
+    };
+    let mut device_name = [0u16; 32];
+    for (slot, ch) in device_name.iter_mut().zip(r"\.\DISPLAY1".encode_utf16()) {
+        *slot = ch;
+    }
+    let (w, h) = display_size();
+    *out = OutputDesc {
+        device_name,
+        desktop_coordinates: [0, 0, w as i32, h as i32],
+        attached_to_desktop: 1,
+        rotation: 1,
+        monitor: 0x10001,
+    };
+    S_OK
+}
+
+extern "win64" fn closest_mode(_: This, asked: *const Mode, out: *mut Mode, _: This) -> HRESULT {
+    let Some(out) = (unsafe { out.as_mut() }) else {
+        return E_INVALIDARG;
+    };
+    let (dw, dh) = display_size();
+    let req = unsafe { asked.as_ref() };
+    *out = Mode {
+        width: req.map(|m| if m.width != 0 { m.width } else { dw }).unwrap_or(dw),
+        height: req.map(|m| if m.height != 0 { m.height } else { dh }).unwrap_or(dh),
+        refresh: [60, 1],
+        format: req.map(|m| if m.format != 0 { m.format } else { 28 }).unwrap_or(28),
+        scanlines: 1,
+        scaling: 0,
+        flags: 0,
+    };
+    S_OK
+}
+
+extern "win64" fn modes1(
+    _: This,
+    format: u32,
+    _flags: u32,
+    count: *mut u32,
+    out: *mut Mode1,
+) -> HRESULT {
+    let Some(count) = (unsafe { count.as_mut() }) else {
+        return E_INVALIDARG;
+    };
+    if out.is_null() {
+        *count = 1;
+        return S_OK;
+    }
+    if *count < 1 {
+        return MORE_DATA;
+    }
+    *count = 1;
+    let (width, height) = display_size();
+    let mode = Mode1 {
+        width,
+        height,
+        refresh: [60, 1],
+        format: if format != 0 { format } else { 28 },
+        scanlines: 1,
+        scaling: 0,
+        flags: 0,
+        stereo: 0,
+    };
+    unsafe { out.write(mode) };
+    S_OK
+}
+
+extern "win64" fn closest_mode1(_: This, asked: *const Mode1, out: *mut Mode1, _: This) -> HRESULT {
+    let Some(out) = (unsafe { out.as_mut() }) else {
+        return E_INVALIDARG;
+    };
+    let (dw, dh) = display_size();
+    let req = unsafe { asked.as_ref() };
+    *out = Mode1 {
+        width: req.map(|m| if m.width != 0 { m.width } else { dw }).unwrap_or(dw),
+        height: req.map(|m| if m.height != 0 { m.height } else { dh }).unwrap_or(dh),
+        refresh: [60, 1],
+        format: req.map(|m| if m.format != 0 { m.format } else { 28 }).unwrap_or(28),
+        scanlines: 1,
+        scaling: 0,
+        flags: 0,
+        stereo: 0,
+    };
+    S_OK
+}
+
 static OUTPUT_FUNCTIONS: Table<32> = {
     let mut f = object::missing_table::<OUTPUT, 32>();
     f[0] = output_query as *const ();
     f[6] = output_parent as *const (); // 0x30
+    f[7] = output_desc as *const (); // 0x38
+    f[8] = modes as *const (); // 0x40
+    f[9] = closest_mode as *const (); // 0x48
+    f[19] = modes1 as *const (); // 0x98
+    f[20] = closest_mode1 as *const (); // 0xa0
     f[21] = modes as *const (); // 0xa8
     Table(f)
 };
