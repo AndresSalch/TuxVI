@@ -8,15 +8,12 @@ use crate::{Console, Unimplemented};
 #[path = "fsr_4k.rs"]
 mod fsr_4k;
 
-#[cfg(any(windows, test))]
 const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
 
-#[cfg(any(windows, test))]
 fn skip_cpu_check(value: Option<&str>) -> bool {
     value == Some("1")
 }
 
-#[cfg(any(windows, test))]
 fn check_cpu_features_with(has_avx2: bool, skip_env: Option<&str>) -> Result<()> {
     if has_avx2 || skip_cpu_check(skip_env) {
         return Ok(());
@@ -29,7 +26,6 @@ fn check_cpu_features_with(has_avx2: bool, skip_env: Option<&str>) -> Result<()>
 
 /// Pre-flight check before executing title code: Xbox Series binaries are
 /// compiled for Zen 2 and require AVX2.
-#[cfg(windows)]
 fn check_cpu_features() -> Result<()> {
     #[cfg(target_arch = "x86_64")]
     let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
@@ -39,7 +35,6 @@ fn check_cpu_features() -> Result<()> {
     check_cpu_features_with(has_avx2, skip.as_deref())
 }
 
-#[cfg(windows)]
 pub fn run(
     exe: &Path,
     unimplemented: Unimplemented,
@@ -55,8 +50,10 @@ pub fn run(
         check_cpu_features()?;
     }
     // A title that relaunched itself: the old process must be gone first.
+    #[cfg(windows)]
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
+    #[cfg(windows)]
     let fsr = fsr_4k::FsrPreset::requested()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
@@ -67,25 +64,26 @@ pub fn run(
     }
 
     let images = cfg.cache_subdir("images")?;
+    #[cfg(windows)]
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    #[cfg(windows)]
     let image = if let Some(preset) = fsr {
         anyhow::ensure!(matches!(console, Console::SeriesX), "FSR 4K requires Series X mode");
         fsr_4k::prepare_fsr_4k(&mut prepared, preset)?;
         let dir = cfg.fidelityfx_dir.as_deref().context(
             "FSR 4K requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
         )?;
-        // Select the provider before the first lookup builds the import registry.
         victory_hle::modules::fidelityfx::use_host_dir(dir)
             .map_err(anyhow::Error::msg)
             .with_context(|| format!("loading the PC FSR upscaler from {}", dir.display()))?;
-        // SAFETY: Windows supports setting the environment across threads.
-        // No title code has run or queried DXGI yet.
         unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", "3840x2160") };
         let cache = cfg.cache_subdir(&format!("images/fsr-{}-4k-sdr", preset.name()))?;
         victory_loader::load(&prepared, &cache)?
     } else {
         victory_loader::load(&prepared, &images)?
     };
+    #[cfg(not(windows))]
+    let image = victory_loader::load(&prepared, &images)?;
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
@@ -119,9 +117,15 @@ pub fn run(
         title.storage_bytes >> 20
     );
     // The console's fixed drives: the package as `G:`, temporary files `T:`.
+    #[cfg(windows)]
     victory_hle::modules::files::mount_at('G', title_dir);
+    #[cfg(not(windows))]
+    victory_hle::modules::win32_linux::mount_linux('G', title_dir);
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
+    #[cfg(windows)]
     victory_hle::modules::files::mount_at('T', &temp);
+    #[cfg(not(windows))]
+    victory_hle::modules::win32_linux::mount_linux('T', &temp);
     victory_hle::runtime::set_title(victory_hle::runtime::Title { storage, ..title });
     victory_hle::console::set(match console {
         Console::SeriesX => victory_hle::console::Console::SeriesX,
@@ -185,9 +189,9 @@ pub fn run(
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    #[cfg(windows)]
     if execute {
         let size = image.info().size_of_image as usize;
-        // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
     }
     // Renderer port #2 (VICTORY_PORT_DESCRIPTORS=1): the title's stores of
@@ -239,8 +243,10 @@ pub fn run(
         return Ok(());
     }
     victory_loader::report_crashes();
+    #[cfg(windows)]
     victory_loader::set_before_thread_shutdown(victory_hle::known_pipelines::flush);
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    #[cfg(windows)]
     victory_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
@@ -260,6 +266,7 @@ pub fn run(
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    #[cfg(windows)]
     victory_hle::known_pipelines::flush();
     println!("title exited with {code}");
     Ok(())
@@ -396,10 +403,14 @@ fn title_dll(host: &victory_hle::HostPolicy, dll: &str) -> bool {
     !host.allows(dll) && !victory_hle::registry().iter().any(|m| m.serves(dll))
 }
 
+#[cfg(not(windows))]
+fn title_dll(_host: &victory_hle::HostPolicy, dll: &str) -> bool {
+    !victory_hle::registry().iter().any(|m| m.serves(dll))
+}
+
 /// The DLLs among `imported` (the main image's static imports) that must
 /// come from the title's folder (`wanted`) but were not mapped from it:
 /// none of their imports can be bound. Each named once, case ignored.
-#[cfg(any(windows, test))]
 fn absent_title_dlls(
     imported: &[&str],
     mapped: &[&str],
@@ -417,7 +428,6 @@ fn absent_title_dlls(
 
 /// Title DLLs the title loads itself (`LoadLibrary`) that nothing imports,
 /// e.g. The title's upscaler behind its FidelityFX loader.
-#[cfg(windows)]
 struct LateDlls {
     host: victory_hle::HostPolicy,
     title_dir: std::path::PathBuf,
@@ -428,7 +438,6 @@ struct LateDlls {
     lock: LoaderLock,
 }
 
-#[cfg(windows)]
 impl LateDlls {
     /// Every `LoadLibrary` of the title comes here first. Returns a title
     /// image called `file`, mapping it and the title DLLs it needs first,
@@ -509,14 +518,12 @@ impl LateDlls {
 
 /// The Windows loader lock's shape: one thread at a time, re-entered by
 /// the thread that holds it.
-#[cfg(windows)]
 #[derive(Default)]
 struct LoaderLock {
     owner: std::sync::Mutex<(Option<std::thread::ThreadId>, usize)>,
     free: std::sync::Condvar,
 }
 
-#[cfg(windows)]
 impl LoaderLock {
     fn hold<T>(&self, f: impl FnOnce() -> T) -> T {
         let me = std::thread::current().id();
@@ -637,7 +644,4 @@ mod cpu_check_tests {
     }
 }
 
-#[cfg(not(windows))]
-pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<()> {
-    anyhow::bail!("running titles requires Windows")
-}
+

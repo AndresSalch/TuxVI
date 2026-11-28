@@ -372,7 +372,7 @@ struct SysProcPerfInfo {
 impl CpuMeter {
     fn sample(&mut self) {
         use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-        type NtQuery = unsafe extern "system" fn(u32, *mut u8, u32, *mut u32) -> i32;
+        type NtQuery = unsafe extern "win64" fn(u32, *mut u8, u32, *mut u32) -> i32;
         static FN: OnceLock<Option<NtQuery>> = OnceLock::new();
         let query = *FN.get_or_init(|| unsafe {
             let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
@@ -380,7 +380,7 @@ impl CpuMeter {
                 return None;
             }
             let p = GetProcAddress(ntdll, c"NtQuerySystemInformation".as_ptr().cast())?;
-            Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, NtQuery>(p))
+            Some(std::mem::transmute::<unsafe extern "win64" fn() -> isize, NtQuery>(p))
         });
         let Some(query) = query else { return };
         let n = std::thread::available_parallelism().map_or(8, |n| n.get()).min(64);

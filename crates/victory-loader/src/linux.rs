@@ -146,7 +146,17 @@ fn map_imports(info: &ImageInfo, dirs: (&Path, &Path), wanted: &dyn Fn(&str) -> 
 
 fn map_dll(name: &str, dirs: (&Path, &Path), wanted: &dyn Fn(&str) -> bool, seen: &mut HashSet<String>, loaded: &mut Vec<(String, LoadedImage)>) -> Result<()> {
     let name = name.to_ascii_lowercase();
-    let path = dirs.0.join(&name);
+    let mut path = dirs.0.join(&name);
+    if !path.is_file() {
+        if let Ok(rd) = std::fs::read_dir(dirs.0) {
+            for ent in rd.flatten() {
+                if ent.file_name().to_string_lossy().eq_ignore_ascii_case(&name) {
+                    path = ent.path();
+                    break;
+                }
+            }
+        }
+    }
     if !seen.insert(name.clone()) || !wanted(&name) || !path.is_file() { return Ok(()); }
     let original = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
     let prepared = prepare(&original).with_context(|| format!("preparing {}", path.display()))?;
@@ -171,7 +181,113 @@ impl ImportResolver for WithTitleDlls<'_> {
     }
 }
 
+extern "win64" fn sysmem_fallback_alloc(_this: usize, size: usize, align: usize, _heap: usize) -> *mut c_void {
+    let mut out = std::ptr::null_mut();
+    let a = align.max(16).next_power_of_two();
+    let sz = size.max(16);
+    if unsafe { libc::posix_memalign(&mut out, a, sz) } == 0 && !out.is_null() {
+        unsafe { std::ptr::write_bytes(out, 0, sz) };
+        out
+    } else {
+        std::ptr::null_mut()
+    }
+}
+extern "win64" fn sysmem_fallback_free(_this: usize, _ptr: *mut c_void) {}
+
 impl LoadedImage {
+    pub fn init_thread_teb(image_base: usize) {
+        if image_base == 0x140000000 {
+            unsafe {
+                let vtbl_page = (image_base + 0x62fc000) as *mut c_void;
+                libc::mprotect(vtbl_page, 0x1000, libc::PROT_READ | libc::PROT_WRITE);
+                let vtbl = (image_base + 0x62fc060) as *mut usize;
+                *vtbl.add(0) = sysmem_fallback_alloc as *const () as usize;
+                *vtbl.add(1) = sysmem_fallback_alloc as *const () as usize;
+                *vtbl.add(2) = sysmem_fallback_alloc as *const () as usize;
+                *vtbl.add(3) = sysmem_fallback_alloc as *const () as usize;
+                *vtbl.add(4) = sysmem_fallback_free as *const () as usize;
+                let pool0 = *((image_base + 0xaad45b8) as *const usize);
+                if pool0 > 0x100000 && pool0 != image_base + 0x71c1560 {
+                    let g_alloc8 = (image_base + 0xaad45f8) as *mut usize;
+                    if *g_alloc8 == image_base + 0x71c1560 {
+                        *g_alloc8 = pool0;
+                    }
+                }
+            }
+        }
+        unsafe {
+            let ss_mem = libc::mmap(
+                std::ptr::null_mut(),
+                0x100000,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            if ss_mem != libc::MAP_FAILED && !ss_mem.is_null() {
+                let ss = libc::stack_t {
+                    ss_sp: ss_mem,
+                    ss_flags: 0,
+                    ss_size: 0x100000,
+                };
+                libc::sigaltstack(&ss, std::ptr::null_mut());
+            }
+        }
+        let teb_size = 0x3000usize;
+        let mem = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                teb_size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if mem == libc::MAP_FAILED || mem.is_null() {
+            return;
+        }
+        unsafe {
+            let teb = mem as *mut u8;
+            *(teb.add(0x08) as *mut usize) = teb as usize + teb_size;
+            *(teb.add(0x10) as *mut usize) = teb as usize;
+            *(teb.add(0x30) as *mut usize) = teb as usize;
+            let tls_array = teb.add(0x1000);
+            *(teb.add(0x58) as *mut usize) = tls_array as usize;
+            if image_base > 0x100000 {
+                let pe_off = *((image_base + 0x3c) as *const u32) as usize;
+                let tls_dir_rva = *((image_base + pe_off + 24 + 208) as *const u32) as usize;
+                if tls_dir_rva != 0 {
+                    let dir = (image_base + tls_dir_rva) as *const u64;
+                    let start_va = *dir as usize;
+                    let end_va = *dir.add(1) as usize;
+                    let zero_fill = *((image_base + tls_dir_rva + 32) as *const u32) as usize;
+                    let raw_len = end_va.saturating_sub(start_va);
+                    let total_len = (raw_len + zero_fill).max(0x2000);
+                    let tls_block = libc::mmap(
+                        std::ptr::null_mut(),
+                        total_len,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                        -1,
+                        0,
+                    ) as *mut u8;
+                    if !tls_block.is_null() && tls_block != libc::MAP_FAILED as *mut u8 {
+                        if raw_len > 0 && start_va > 0x100000 {
+                            std::ptr::copy_nonoverlapping(start_va as *const u8, tls_block, raw_len);
+                        }
+                        *(tls_array as *mut usize) = tls_block as usize;
+                        if total_len >= 0x13b0 && image_base == 0x140000000 {
+                            *(tls_block.add(4) as *mut u32) = 0x8000_0000;
+                *(tls_block.add(0x13a8) as *mut usize) = image_base + 0x71c1560;
+                        }
+                    }
+                }
+            }
+            libc::syscall(libc::SYS_arch_prctl, 0x1001usize, teb as usize);
+        }
+    }
+
     pub fn base(&self) -> usize { self.base }
     pub fn info(&self) -> &ImageInfo { &self.info }
 
@@ -229,6 +345,8 @@ impl LoadedImage {
             let slot = (self.base + rva as usize) as *mut u64;
             // SAFETY: target lies within mapped image.
             unsafe {
+                let page = (slot as usize) & !0xfff;
+                libc::mprotect(page as *mut c_void, 0x2000, libc::PROT_READ | libc::PROT_WRITE);
                 slot.write_unaligned(address as u64);
             }
         }
@@ -270,6 +388,7 @@ impl LoadedImage {
     pub unsafe fn spawn_main(self: Arc<Self>, dlls: Vec<(String, LoadedImage)>) -> Result<std::thread::JoinHandle<Result<u32>>> {
         let stack = (self.info.stack_reserve as usize).max(1 << 20);
         std::thread::Builder::new().name("title-main".into()).stack_size(stack).spawn(move || {
+            Self::init_thread_teb(self.base);
             for (name, dll) in &dlls {
                 unsafe { dll.attach() }.with_context(|| format!("attaching {name}"))?;
             }

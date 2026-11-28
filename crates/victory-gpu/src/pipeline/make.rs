@@ -227,7 +227,7 @@ fn guard_start() {
 
 /// The handler: a worker inside a compile read or wrote one of the first
 /// pages. See [`guard_start`].
-unsafe extern "system" fn compiler_crashed(
+unsafe extern "win64" fn compiler_crashed(
     info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
 ) -> i32 {
     use windows_sys::Win32::System::Threading::{SetEvent, Sleep};

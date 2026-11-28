@@ -8,13 +8,11 @@
 //! `file` (package paths), `thread` (TLS callbacks for title threads),
 //! `xaudio2`, `xstore` stubs.
 
-#[cfg(windows)]
 pub mod apu;
 pub mod audio;
 pub mod d3d12x;
 pub mod display;
 pub mod dsp;
-#[cfg(windows)]
 pub mod dstorage;
 #[cfg(windows)]
 pub mod fidelityfx;
@@ -41,6 +39,12 @@ pub mod xgameui;
 pub mod xmem;
 #[cfg(not(windows))]
 pub mod xmem_linux;
+#[cfg(not(windows))]
+pub mod ucrt_linux;
+#[cfg(not(windows))]
+pub mod win32_linux;
+#[cfg(not(windows))]
+pub use xmem_linux as xmem;
 pub mod xnetworking;
 pub mod xpackage;
 pub mod xstore;
@@ -59,11 +63,9 @@ pub(crate) fn all() -> Vec<HleModule> {
         dsp::module(),
         xg::module(),
     ];
-    #[cfg(windows)]
     all.push(apu::module());
     #[cfg(windows)]
     all.push(media::module());
-    #[cfg(windows)]
     all.push(dstorage::module());
     #[cfg(windows)]
     all.push(files::module());
@@ -80,5 +82,9 @@ pub(crate) fn all() -> Vec<HleModule> {
     }
     #[cfg(not(windows))]
     all.push(xmem_linux::module());
+    #[cfg(not(windows))]
+    all.push(ucrt_linux::module());
+    #[cfg(not(windows))]
+    all.push(win32_linux::module());
     all
 }

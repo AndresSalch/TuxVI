@@ -140,3 +140,10 @@ pub use watch::{
 };
 #[cfg(not(windows))]
 pub(crate) mod vulkan;
+
+#[cfg(not(windows))]
+pub fn kernel_will_write(_address: usize, _len: usize) {}
+#[cfg(not(windows))]
+pub fn kernel_writing(_address: usize, _len: usize) {}
+#[cfg(not(windows))]
+pub fn title_memory_written(_address: usize, _len: usize, _dirty: bool) {}

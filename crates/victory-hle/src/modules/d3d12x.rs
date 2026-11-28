@@ -12,17 +12,17 @@ use crate::{HleExport, HleModule};
 /// Device creation; first hands the device the title's general allocator
 /// (`XMemAlloc`, which honours the title's hooks) for resource memory.
 #[cfg(not(windows))]
-extern "system" fn linux_alloc(size: usize, attributes: u64) -> *mut c_void {
+extern "win64" fn linux_alloc(size: usize, attributes: u64) -> *mut c_void {
     super::xmem_linux::XMemAlloc(size, attributes)
 }
 
 #[cfg(not(windows))]
-extern "system" fn linux_free(address: *mut c_void, attributes: u64) {
+extern "win64" fn linux_free(address: *mut c_void, attributes: u64) {
     super::xmem_linux::XMemFree(address, attributes);
 }
 
 #[cfg(windows)]
-extern "system" fn create_device(
+extern "win64" fn create_device(
     adapter: *const c_void,
     parameters: *const u32,
     iid: *const Iid,
