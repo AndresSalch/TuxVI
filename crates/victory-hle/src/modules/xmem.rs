@@ -88,8 +88,8 @@ pub extern "win64" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
     kind: u32,
-    flags: u64,
     protect: u32,
+    flags: u64,
 ) -> *mut c_void {
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
@@ -329,8 +329,8 @@ pub extern "win64" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_v
             std::ptr::null_mut(),
             size,
             MEM_RESERVE | MEM_COMMIT,
-            GRAPHICS | ADDRESS_32BIT,
             PAGE_READWRITE,
+            GRAPHICS | ADDRESS_32BIT,
         );
     }
     let Some(layout) = layout(size, attributes) else {
@@ -2052,8 +2052,8 @@ mod tests {
             std::ptr::null_mut(),
             4 * MIB,
             PAGES_2M | MEM_RESERVE | MEM_COMMIT,
-            GRAPHICS | 7 << 12, // 40-bit addresses
             PAGE_READWRITE | GPU_READ_WRITE,
+            GRAPHICS | 7 << 12, // 40-bit addresses
         );
         assert!(!p.is_null());
         assert_eq!(p as usize % (2 * MIB), 0);
@@ -2085,8 +2085,8 @@ mod tests {
             std::ptr::null_mut(),
             16 << 30,
             MEM_RESERVE,
-            GRAPHICS,
             PAGE_NOACCESS,
+            GRAPHICS,
         );
         assert!(!p.is_null() && (p as usize) >= 1 << 32, "{p:p}");
         assert!((p as usize) + (16 << 30) <= 1 << 40, "{p:p}");
@@ -2141,7 +2141,7 @@ mod tests {
         // As the title's heap: a 32-bit reservation of 64 KiB pages, all of
         // its pages from one call, mapped piece by piece in another order.
         // The title's own kind: reserve and 0x40000, no 64 KiB page bits.
-        let base = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, GRAPHICS | ADDRESS_32BIT, PAGE_NOACCESS);
+        let base = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, GRAPHICS | ADDRESS_32BIT);
         assert!(!base.is_null() && (base as usize) < 1 << 32);
         assert!(LOW_RESERVATIONS.lock().unwrap().iter().any(|r| r.0 == base as usize), "the reservation is known");
         let pages = allocate(4);
@@ -2178,8 +2178,8 @@ mod tests {
                 std::ptr::null_mut(),
                 3 * PAGE,
                 MEM_RESERVE | PAGES_64K,
-                0,
                 PAGE_READWRITE,
+                0,
             )
         };
         let (a, b) = (reserve(), reserve());
@@ -2255,8 +2255,8 @@ mod tests {
             std::ptr::null_mut(),
             3 * PAGE,
             MEM_RESERVE | PAGES_64K,
-            0,
             PAGE_READWRITE,
+            0,
         );
         assert!(!a.is_null());
         assert_eq!(XMemMapPhysicalPages(a, 3, pages.as_ptr()), a);
@@ -2306,8 +2306,8 @@ mod tests {
                 std::ptr::null_mut(),
                 4 * PAGE,
                 MEM_RESERVE | PAGES_64K,
-                0,
                 PAGE_READWRITE,
+                0,
             );
             assert!(!a.is_null());
             assert_eq!(XMemMapPhysicalPages(a, 4, pages.as_ptr()), a);
@@ -2349,7 +2349,7 @@ mod tests {
     fn a_scatter_of_many_pages_is_what_one_after_the_other_is() {
         const N: usize = 200;
         let pages = allocate(N);
-        let a = XMemVirtualAlloc(std::ptr::null_mut(), 2 * N * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE) as usize;
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 2 * N * PAGE, MEM_RESERVE | PAGES_64K, PAGE_READWRITE, 0) as usize;
         let at = |k: usize| (a + k * PAGE) as *mut c_void;
         let first = |k: usize| at(k).cast::<u64>();
         for round in 0..4_usize {
@@ -2409,7 +2409,7 @@ mod tests {
     #[test]
     fn pages_mapped_again_hold_what_they_held() {
         let pages = allocate(3);
-        let a = XMemVirtualAlloc(std::ptr::null_mut(), 8 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 8 * PAGE, MEM_RESERVE | PAGES_64K, PAGE_READWRITE, 0);
         assert!(!a.is_null());
         let at = |k: usize| a.wrapping_byte_add(k * PAGE);
         for round in 0..6_usize {
@@ -2450,8 +2450,8 @@ mod tests {
             std::ptr::null_mut(),
             2 * PAGE,
             MEM_RESERVE | PAGES_64K,
-            0,
             PAGE_READWRITE,
+            0,
         );
         assert!(!a.is_null());
         assert_eq!(XMemMapPhysicalPages(a, 2, pages.as_ptr()), a);
@@ -2494,7 +2494,7 @@ mod tests {
         use std::sync::atomic::AtomicU64;
         use std::time::{Duration, Instant};
         let pages = allocate(1024);
-        let a = XMemVirtualAlloc(std::ptr::null_mut(), 1024 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE) as usize;
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 1024 * PAGE, MEM_RESERVE | PAGES_64K, PAGE_READWRITE, 0) as usize;
         for mapping in [false, true] {
             let (done, waited, worst, maps) =
                 (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
@@ -2615,7 +2615,7 @@ mod tests {
     fn pages_say_where_they_are_mapped() {
         let pages = allocate(3);
         let reserve = |n: usize| {
-            let at = XMemVirtualAlloc(std::ptr::null_mut(), n * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+            let at = XMemVirtualAlloc(std::ptr::null_mut(), n * PAGE, MEM_RESERVE | PAGES_64K, PAGE_READWRITE, 0);
             assert!(!at.is_null());
             at
         };

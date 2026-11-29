@@ -1020,8 +1020,11 @@ impl Memory {
         let layout = Layout::from_size_align(info.size as usize, info.alignment as usize)
             .map_err(|_| E_INVALIDARG)?;
         let attributes = resource_attributes(info, heap_kind);
-        let ptr =
-            NonNull::new(alloc(layout.size(), attributes).cast::<u8>()).ok_or(E_OUTOFMEMORY)?;
+        let raw = alloc(layout.size(), attributes).cast::<u8>();
+        let Some(ptr) = NonNull::new(raw) else {
+            tracing::debug!(size = layout.size(), attributes, "title graphics allocator returned null; using host backing");
+            return Memory::new(info);
+        };
         // SAFETY: the allocator handed out `size` bytes.
         unsafe { ptr.as_ptr().write_bytes(0, layout.size()) };
         Ok(Memory {

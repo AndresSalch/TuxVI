@@ -80,7 +80,12 @@ fn title_path(module: *mut c_void) -> Option<String> {
     } else {
         module as usize
     };
-    Some(runtime::image_path(base)?.to_string_lossy().into_owned())
+    let raw = runtime::image_path(base)?.to_string_lossy().into_owned();
+    #[cfg(not(windows))]
+    if let Some(name) = std::path::Path::new(&raw).file_name().and_then(|n| n.to_str()) {
+        return Some(format!(r"G:\{name}"));
+    }
+    Some(raw)
 }
 
 /// `GetModuleFileName`'s contract: copy with a NUL; if it does not fit,
@@ -659,8 +664,11 @@ mod host {
         0
     }
 
-    pub(super) fn disable_thread_library_calls(_: *mut c_void) -> i32 {
-        0
+    pub(super) fn disable_thread_library_calls(module: *mut c_void) -> i32 {
+        match victory_loader::linux::disable_thread_calls(module as usize) {
+            Some(done) => i32::from(done),
+            None => 0,
+        }
     }
 
     pub(super) fn exit(code: i32) -> ! {

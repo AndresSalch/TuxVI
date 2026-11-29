@@ -2451,8 +2451,8 @@ mod tests {
             std::ptr::null_mut(),
             2 * PAGE,
             0x2000 | 0x2040_0000, // reserve, 64 KiB pages
-            0,
             0x04,
+            0,
         );
         assert!(!mapped.is_null());
         assert_eq!(
@@ -2517,8 +2517,8 @@ mod tests {
                 std::ptr::null_mut(),
                 3 * PAGE,
                 0x2000 | 0x2040_0000, // reserve, 64 KiB pages
-                0,
                 0x04,
+                0,
             );
             assert!(!mapped.is_null());
             assert_eq!(

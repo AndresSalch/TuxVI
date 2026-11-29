@@ -173,23 +173,307 @@ pub extern "win64" fn c_fseeki64(stream: *mut libc::FILE, offset: i64, whence: c
 pub extern "win64" fn c_ftelli64(stream: *mut libc::FILE) -> i64 {
     if stream.is_null() { -1 } else { unsafe { libc::ftello(stream) } }
 }
+type Win64Cmp = unsafe extern "win64" fn(*const c_void, *const c_void) -> c_int;
+pub extern "win64" fn win64_qsort(base: *mut u8, nmemb: usize, size: usize, cmp: Option<Win64Cmp>) {
+    let Some(cmp) = cmp else { return; };
+    if base.is_null() || nmemb < 2 || size == 0 { return; }
+    let mut idxs: Vec<usize> = (0..nmemb).collect();
+    idxs.sort_by(|&a, &b| {
+        let r = unsafe { cmp(base.add(a * size).cast(), base.add(b * size).cast()) };
+        r.cmp(&0)
+    });
+    let orig = unsafe { std::slice::from_raw_parts(base, nmemb * size) }.to_vec();
+    for (dst_i, &src_i) in idxs.iter().enumerate() {
+        unsafe { std::ptr::copy_nonoverlapping(orig.as_ptr().add(src_i * size), base.add(dst_i * size), size); }
+    }
+}
+pub extern "win64" fn win64_bsearch(key: *const c_void, base: *const u8, nmemb: usize, size: usize, cmp: Option<Win64Cmp>) -> *mut c_void {
+    let Some(cmp) = cmp else { return std::ptr::null_mut(); };
+    if key.is_null() || base.is_null() || nmemb == 0 || size == 0 { return std::ptr::null_mut(); }
+    let (mut lo, mut hi) = (0usize, nmemb);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let elem = unsafe { base.add(mid * size) };
+        let r = unsafe { cmp(key, elem.cast()) };
+        if r == 0 { return elem.cast_mut().cast(); }
+        else if r < 0 { hi = mid; }
+        else { lo = mid + 1; }
+    }
+    std::ptr::null_mut()
+}
+pub extern "win64" fn c_strcpy(dst: *mut c_char, src: *const c_char) -> *mut c_char {
+    if !dst.is_null() && !src.is_null() { unsafe { libc::strcpy(dst, src) }; }
+    dst
+}
+pub extern "win64" fn c_strncpy(dst: *mut c_char, src: *const c_char, n: usize) -> *mut c_char {
+    if !dst.is_null() && !src.is_null() { unsafe { libc::strncpy(dst, src, n) }; }
+    dst
+}
+pub extern "win64" fn c_strcat(dst: *mut c_char, src: *const c_char) -> *mut c_char {
+    if !dst.is_null() && !src.is_null() { unsafe { libc::strcat(dst, src) }; }
+    dst
+}
+pub extern "win64" fn GetUserDefaultLocaleName(out: *mut u16, len: i32) -> i32 {
+    let loc: [u16; 6] = [b'e' as u16, b'n' as u16, b'-' as u16, b'U' as u16, b'S' as u16, 0];
+    if !out.is_null() && len >= 6 { unsafe { std::ptr::copy_nonoverlapping(loc.as_ptr(), out, 6); } }
+    6
+}
+pub extern "win64" fn c_atoi(p: *const c_char) -> c_int { if p.is_null() { 0 } else { unsafe { libc::atoi(p) } } }
+pub extern "win64" fn c_atol(p: *const c_char) -> i32 { if p.is_null() { 0 } else { unsafe { libc::atol(p) as i32 } } }
+pub extern "win64" fn c_atoi64(p: *const c_char) -> i64 { if p.is_null() { 0 } else { unsafe { libc::atoll(p) } } }
+pub extern "win64" fn c_atof(p: *const c_char) -> f64 { if p.is_null() { 0.0 } else { unsafe { libc::atof(p) } } }
+pub extern "win64" fn c_strtol(p: *const c_char, end: *mut *mut c_char, base: c_int) -> i32 { if p.is_null() { 0 } else { unsafe { libc::strtol(p, end, base) as i32 } } }
+pub extern "win64" fn c_strtoul(p: *const c_char, end: *mut *mut c_char, base: c_int) -> u32 { if p.is_null() { 0 } else { unsafe { libc::strtoul(p, end, base) as u32 } } }
+pub extern "win64" fn c_strtoll(p: *const c_char, end: *mut *mut c_char, base: c_int) -> i64 { if p.is_null() { 0 } else { unsafe { libc::strtoll(p, end, base) } } }
+pub extern "win64" fn c_strtoull(p: *const c_char, end: *mut *mut c_char, base: c_int) -> u64 { if p.is_null() { 0 } else { unsafe { libc::strtoull(p, end, base) } } }
+pub extern "win64" fn c_strtod(p: *const c_char, end: *mut *mut c_char) -> f64 { if p.is_null() { 0.0 } else { unsafe { libc::strtod(p, end) } } }
+pub extern "win64" fn c_strtof(p: *const c_char, end: *mut *mut c_char) -> f32 { if p.is_null() { 0.0 } else { unsafe { libc::strtof(p, end) } } }
 pub extern "win64" fn acrt_iob_func(_idx: u32) -> *mut libc::FILE {
     static STD_DUMMY: MsvcFile = MsvcFile { ptr: std::ptr::null_mut(), base: std::ptr::null_mut(), cnt: 0, flags: 2, file: 2, charbuf: 0, bufsiz: 0, _pad: 0, tmpfname: std::ptr::null_mut(), lock: [0; 5], magic: 0x5649_4354_4649_4c45, host: std::ptr::null_mut() };
     &STD_DUMMY as *const MsvcFile as *mut libc::FILE
+}
+unsafe fn format_win64_va(fmt: *const c_char, mut va: *const u64) -> String {
+    if fmt.is_null() { return String::new(); }
+    let bytes = unsafe { std::ffi::CStr::from_ptr(fmt) }.to_bytes();
+    let mut out = String::with_capacity(bytes.len() + 32);
+    let mut i = 0;
+    let next_u64 = |va: &mut *const u64| -> u64 {
+        if (*va).is_null() { return 0; }
+        let v = unsafe { **va };
+        *va = unsafe { (*va).add(1) };
+        v
+    };
+    while i < bytes.len() {
+        if bytes[i] != b'%' {
+            out.push(bytes[i] as char);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i < bytes.len() && bytes[i] == b'%' { out.push('%'); i += 1; continue; }
+        let mut zero_pad = false;
+        while i < bytes.len() && matches!(bytes[i], b'-' | b'+' | b' ' | b'#' | b'0') {
+            if bytes[i] == b'0' { zero_pad = true; }
+            i += 1;
+        }
+        let mut width: usize = 0;
+        if i < bytes.len() && bytes[i] == b'*' { width = next_u64(&mut va) as usize; i += 1; }
+        else { while i < bytes.len() && bytes[i].is_ascii_digit() { width = width * 10 + (bytes[i] - b'0') as usize; i += 1; } }
+        let mut prec: Option<usize> = None;
+        if i < bytes.len() && bytes[i] == b'.' {
+            i += 1;
+            let mut pr = 0usize;
+            if i < bytes.len() && bytes[i] == b'*' { pr = next_u64(&mut va) as usize; i += 1; }
+            else { while i < bytes.len() && bytes[i].is_ascii_digit() { pr = pr * 10 + (bytes[i] - b'0') as usize; i += 1; } }
+            prec = Some(pr);
+        }
+        let mut is_long = false;
+        let mut is_wide = false;
+        while i < bytes.len() && matches!(bytes[i], b'l' | b'h' | b'z' | b'I' | b'w') {
+            if bytes[i] == b'l' { is_wide = !is_long; is_long = true; }
+            if bytes[i] == b'w' { is_wide = true; }
+            if bytes[i] == b'I' && i + 2 < bytes.len() && &bytes[i+1..i+3] == b"64" { is_long = true; i += 2; }
+            else if bytes[i] == b'I' && i + 2 < bytes.len() && &bytes[i+1..i+3] == b"32" { i += 2; }
+            i += 1;
+        }
+        if i >= bytes.len() { break; }
+        let spec = bytes[i]; i += 1;
+        let part = match spec {
+            b's' | b'S' => {
+                let ptr = next_u64(&mut va);
+                if ptr < 0x10000 { "(null)".to_string() }
+                else if is_wide || spec == b'S' {
+                    let p = ptr as *const u16;
+                    let len = (0..4096).take_while(|&k| unsafe { *p.add(k) } != 0).count();
+                    let mut st = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, len) });
+                    if let Some(pr) = prec { st.truncate(pr); }
+                    st
+                } else {
+                    let p = ptr as *const u8;
+                    let len = (0..4096).take_while(|&k| unsafe { *p.add(k) } != 0).count();
+                    let mut st = String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(p, len) }).into_owned();
+                    if let Some(pr) = prec { st.truncate(pr); }
+                    st
+                }
+            }
+            b'd' | b'i' => { let v = next_u64(&mut va); if is_long { format!("{}", v as i64) } else { format!("{}", v as i32) } }
+            b'u' => { let v = next_u64(&mut va); if is_long { format!("{}", v) } else { format!("{}", v as u32) } }
+            b'x' => { let v = next_u64(&mut va); if is_long { format!("{:x}", v) } else { format!("{:x}", v as u32) } }
+            b'X' => { let v = next_u64(&mut va); if is_long { format!("{:X}", v) } else { format!("{:X}", v as u32) } }
+            b'p' => format!("{:016X}", next_u64(&mut va)),
+            b'f' | b'F' | b'g' | b'G' | b'e' | b'E' => {
+                let f = f64::from_bits(next_u64(&mut va));
+                format!("{:.*}", prec.unwrap_or(6), f)
+            }
+            b'c' | b'C' => char::from_u32(next_u64(&mut va) as u32).unwrap_or('?').to_string(),
+            _ => { let _ = next_u64(&mut va); String::new() }
+        };
+        if width > part.len() {
+            let pad = if zero_pad { '0' } else { ' ' };
+            for _ in 0..(width - part.len()) { out.push(pad); }
+        }
+        out.push_str(&part);
+    }
+    out
 }
 pub extern "win64" fn stdio_common_vsprintf(
     _opts: u64,
     buf: *mut c_char,
     buf_sz: usize,
-    _fmt: *const c_char,
+    fmt: *const c_char,
     _locale: *mut c_void,
-    _va: *mut c_void,
+    va: *mut c_void,
 ) -> c_int {
+    let formatted = unsafe { format_win64_va(fmt, va.cast::<u64>()) };
+    let bytes = formatted.as_bytes();
     if !buf.is_null() && buf_sz > 0 {
-        unsafe { *buf = 0 };
+        let n = bytes.len().min(buf_sz - 1);
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.cast::<u8>(), n);
+            *buf.add(n) = 0;
+        }
     }
-    0
+    bytes.len() as c_int
 }
+pub extern "win64" fn stdio_common_vsscanf(
+    _opts: u64,
+    src: *const c_char,
+    src_len: usize,
+    fmt: *const c_char,
+    _locale: *mut c_void,
+    va: *mut c_void,
+) -> c_int {
+    if src.is_null() || fmt.is_null() { return -1; }
+    let src_bytes = if src_len == usize::MAX {
+        unsafe { std::ffi::CStr::from_ptr(src) }.to_bytes()
+    } else {
+        let max_len = (0..src_len).take_while(|&k| unsafe { *src.add(k) } != 0).count();
+        unsafe { std::slice::from_raw_parts(src.cast::<u8>(), max_len) }
+    };
+    let fmt_bytes = unsafe { std::ffi::CStr::from_ptr(fmt) }.to_bytes();
+    let (mut si, mut fi, mut assigned) = (0usize, 0usize, 0i32);
+    let mut args = va.cast::<usize>();
+    let next_ptr = |args: &mut *mut usize| -> usize {
+        if (*args).is_null() { return 0; }
+        let v = unsafe { **args };
+        *args = unsafe { (*args).add(1) };
+        v
+    };
+    while fi < fmt_bytes.len() {
+        let fb = fmt_bytes[fi];
+        if fb.is_ascii_whitespace() {
+            while si < src_bytes.len() && src_bytes[si].is_ascii_whitespace() { si += 1; }
+            fi += 1;
+            continue;
+        }
+        if fb != b'%' {
+            if si >= src_bytes.len() || src_bytes[si] != fb { break; }
+            si += 1; fi += 1;
+            continue;
+        }
+        fi += 1;
+        if fi < fmt_bytes.len() && fmt_bytes[fi] == b'%' {
+            if si >= src_bytes.len() || src_bytes[si] != b'%' { break; }
+            si += 1; fi += 1; continue;
+        }
+        let mut suppress = false;
+        if fi < fmt_bytes.len() && fmt_bytes[fi] == b'*' { suppress = true; fi += 1; }
+        let mut max_w = usize::MAX;
+        if fi < fmt_bytes.len() && fmt_bytes[fi].is_ascii_digit() {
+            max_w = 0;
+            while fi < fmt_bytes.len() && fmt_bytes[fi].is_ascii_digit() {
+                max_w = max_w * 10 + (fmt_bytes[fi] - b'0') as usize;
+                fi += 1;
+            }
+        }
+        let mut is_long = false;
+        let mut is_short = false;
+        while fi < fmt_bytes.len() && matches!(fmt_bytes[fi], b'l' | b'h' | b'z' | b'I') {
+            if fmt_bytes[fi] == b'l' { is_long = true; }
+            if fmt_bytes[fi] == b'h' { is_short = true; }
+            if fmt_bytes[fi] == b'I' && fi + 2 < fmt_bytes.len() && &fmt_bytes[fi+1..fi+3] == b"64" { is_long = true; fi += 2; }
+            fi += 1;
+        }
+        if fi >= fmt_bytes.len() { break; }
+        let spec = fmt_bytes[fi]; fi += 1;
+        if spec != b'c' && spec != b'[' {
+            while si < src_bytes.len() && src_bytes[si].is_ascii_whitespace() { si += 1; }
+        }
+        if si >= src_bytes.len() { return if assigned == 0 { -1 } else { assigned }; }
+        match spec {
+            b'd' | b'i' | b'u' | b'x' | b'X' => {
+                let start = si;
+                let mut taken = 0;
+                if taken < max_w && si < src_bytes.len() && matches!(src_bytes[si], b'+' | b'-') { si += 1; taken += 1; }
+                let radix = if matches!(spec, b'x' | b'X') {
+                    if taken + 2 <= max_w && si + 1 < src_bytes.len() && src_bytes[si] == b'0' && matches!(src_bytes[si+1], b'x' | b'X') { si += 2; taken += 2; }
+                    16
+                } else if spec == b'i' && taken + 2 <= max_w && si + 1 < src_bytes.len() && src_bytes[si] == b'0' && matches!(src_bytes[si+1], b'x' | b'X') {
+                    si += 2; taken += 2; 16
+                } else { 10 };
+                let digits_start = si;
+                while taken < max_w && si < src_bytes.len() && (src_bytes[si] as char).is_digit(radix) { si += 1; taken += 1; }
+                if si == digits_start { break; }
+                let tok = std::str::from_utf8(&src_bytes[start..si]).unwrap_or("0");
+                let clean = tok.trim_start_matches("0x").trim_start_matches("0X");
+                if !suppress {
+                    let out = next_ptr(&mut args);
+                    if out != 0 {
+                        if matches!(spec, b'u' | b'x' | b'X') {
+                            let v = u64::from_str_radix(clean, radix).unwrap_or(0);
+                            unsafe { if is_long { *(out as *mut u64) = v; } else if is_short { *(out as *mut u16) = v as u16; } else { *(out as *mut u32) = v as u32; } }
+                        } else {
+                            let v = i64::from_str_radix(clean, radix).unwrap_or(0);
+                            unsafe { if is_long { *(out as *mut i64) = v; } else if is_short { *(out as *mut i16) = v as i16; } else { *(out as *mut i32) = v as i32; } }
+                        }
+                    }
+                    assigned += 1;
+                }
+            }
+            b'f' | b'F' | b'g' | b'G' | b'e' | b'E' => {
+                let start = si;
+                let mut taken = 0;
+                while taken < max_w && si < src_bytes.len() && matches!(src_bytes[si], b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E') { si += 1; taken += 1; }
+                if si == start { break; }
+                let v: f64 = std::str::from_utf8(&src_bytes[start..si]).ok().and_then(|t| t.parse().ok()).unwrap_or(0.0);
+                if !suppress {
+                    let out = next_ptr(&mut args);
+                    if out != 0 { unsafe { if is_long { *(out as *mut f64) = v; } else { *(out as *mut f32) = v as f32; } } }
+                    assigned += 1;
+                }
+            }
+            b's' => {
+                let start = si;
+                let mut taken = 0;
+                while taken < max_w && si < src_bytes.len() && !src_bytes[si].is_ascii_whitespace() { si += 1; taken += 1; }
+                if si == start { break; }
+                if !suppress {
+                    let out = next_ptr(&mut args) as *mut u8;
+                    let _buf_sz = next_ptr(&mut args);
+                    if !out.is_null() {
+                        let sl = &src_bytes[start..si];
+                        unsafe { std::ptr::copy_nonoverlapping(sl.as_ptr(), out, sl.len()); *out.add(sl.len()) = 0; }
+                    }
+                    assigned += 1;
+                }
+            }
+            b'c' => {
+                let count = if max_w == usize::MAX { 1 } else { max_w };
+                if si + count > src_bytes.len() { break; }
+                if !suppress {
+                    let out = next_ptr(&mut args) as *mut u8;
+                    let _buf_sz = next_ptr(&mut args);
+                    if !out.is_null() { unsafe { std::ptr::copy_nonoverlapping(src_bytes[si..si+count].as_ptr(), out, count); } }
+                    assigned += 1;
+                }
+                si += count;
+            }
+            _ => break,
+        }
+    }
+    assigned
+}
+pub extern "win64" fn stdio_common_vsnprintf_s(opts: u64, buf: *mut c_char, buf_sz: usize, _max: usize, fmt: *const c_char, locale: *mut c_void, va: *mut c_void) -> c_int { stdio_common_vsprintf(opts, buf, buf_sz, fmt, locale, va) }
 pub extern "win64" fn stdio_common_vsprintf_s(
     opts: u64,
     buf: *mut c_char,
@@ -288,7 +572,8 @@ pub extern "win64" fn EnterCriticalSection(cs: *mut usize) {
     let obj = get_cs(cs as usize);
     let mut g = obj.state.lock().unwrap_or_else(|e| e.into_inner());
     while g.0 != 0 && g.0 != tid {
-        g = obj.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        let (ng, _) = obj.cv.wait_timeout(g, std::time::Duration::from_millis(250)).unwrap_or_else(|e| e.into_inner());
+        g = ng;
     }
     g.0 = tid;
     g.1 += 1;
@@ -340,7 +625,8 @@ pub extern "win64" fn AcquireSRWLockExclusive(lock: *mut usize) {
     let obj = get_srw(lock as usize);
     let mut g = obj.0.lock().unwrap_or_else(|e| e.into_inner());
     while *g != 0 {
-        g = obj.1.wait(g).unwrap_or_else(|e| e.into_inner());
+        let (ng, _) = obj.1.wait_timeout(g, std::time::Duration::from_millis(250)).unwrap_or_else(|e| e.into_inner());
+        g = ng;
     }
     *g = -1;
 }
@@ -789,8 +1075,28 @@ dlls: &[
 "api-ms-win-core-debug-l1-1-0.dll",
 "api-ms-win-core-interlocked-l1-1-0.dll",
 "api-ms-win-core-rtlsupport-l1-1-0.dll",
+"api-ms-win-core-localization-l1-2-0.dll",
+"api-ms-win-crt-convert-l1-1-0.dll",
 ],
 exports: vec![
+HleExport { name: "atoi", address: c_atoi as *const () as usize },
+HleExport { name: "atol", address: c_atol as *const () as usize },
+HleExport { name: "_atoi64", address: c_atoi64 as *const () as usize },
+HleExport { name: "atof", address: c_atof as *const () as usize },
+HleExport { name: "strtol", address: c_strtol as *const () as usize },
+HleExport { name: "strtoul", address: c_strtoul as *const () as usize },
+HleExport { name: "strtoll", address: c_strtoll as *const () as usize },
+HleExport { name: "strtoull", address: c_strtoull as *const () as usize },
+HleExport { name: "strtod", address: c_strtod as *const () as usize },
+HleExport { name: "strtof", address: c_strtof as *const () as usize },
+
+HleExport { name: "qsort", address: win64_qsort as *const () as usize },
+HleExport { name: "bsearch", address: win64_bsearch as *const () as usize },
+HleExport { name: "strcpy", address: c_strcpy as *const () as usize },
+HleExport { name: "strncpy", address: c_strncpy as *const () as usize },
+HleExport { name: "strcat", address: c_strcat as *const () as usize },
+HleExport { name: "GetUserDefaultLocaleName", address: GetUserDefaultLocaleName as *const () as usize },
+
 HleExport { name: "_wfopen_s", address: msvc_wfopen_s as *const () as usize },
 HleExport { name: "fopen_s", address: msvc_fopen_s as *const () as usize },
 HleExport { name: "fputc", address: msvc_fputc as *const () as usize },
@@ -881,6 +1187,8 @@ HleExport { name: "_ftelli64", address: msvc_ftell as *const () as usize },
 HleExport { name: "__acrt_iob_func", address: acrt_iob_func as *const () as usize },
 HleExport { name: "__stdio_common_vsprintf", address: stdio_common_vsprintf as *const () as usize },
 HleExport { name: "__stdio_common_vsprintf_s", address: stdio_common_vsprintf_s as *const () as usize },
+HleExport { name: "__stdio_common_vsscanf", address: stdio_common_vsscanf as *const () as usize },
+HleExport { name: "__stdio_common_vsnprintf_s", address: stdio_common_vsnprintf_s as *const () as usize },
 HleExport { name: "QueryPerformanceCounter", address: QueryPerformanceCounter as *const () as usize },
 HleExport { name: "QueryPerformanceFrequency", address: QueryPerformanceFrequency as *const () as usize },
 HleExport { name: "GetSystemTimeAsFileTime", address: GetSystemTimeAsFileTime as *const () as usize },
@@ -911,7 +1219,7 @@ HleExport { name: "InitializeSListHead", address: InitializeSListHead as *const 
 HleExport { name: "RtlCaptureContext", address: RtlCaptureContext as *const () as usize },
 HleExport { name: "RtlLookupFunctionEntry", address: RtlLookupFunctionEntry as *const () as usize },
 HleExport { name: "strcspn", address: crt_strcspn as *const () as usize },
-//HleExport { name: "strstr", address: crt_strstr as *const () as usize },
+HleExport { name: "strstr", address: crt_strstr as *const () as usize },
 //HleExport { name: "strcpy", address: crt_strcpy as *const () as usize },
 //HleExport { name: "strcat", address: crt_strcat as *const () as usize },
 //HleExport { name: "strncpy", address: crt_strncpy as *const () as usize },
@@ -923,6 +1231,41 @@ HleExport { name: "strcspn", address: crt_strcspn as *const () as usize },
 //HleExport { name: "strtod", address: crt_strtod as *const () as usize },
 //HleExport { name: "strtof", address: crt_strtof as *const () as usize },
 HleExport { name: "_strnicmp", address: crt_strnicmp as *const () as usize },
+HleExport { name: "ceilf", address: crt_ceilf as *const () as usize },
+HleExport { name: "log", address: crt_log as *const () as usize },
+HleExport { name: "log2", address: crt_log2 as *const () as usize },
+HleExport { name: "log2f", address: crt_log2f as *const () as usize },
+HleExport { name: "logf", address: crt_logf as *const () as usize },
+HleExport { name: "exp", address: crt_exp as *const () as usize },
+HleExport { name: "exp2", address: crt_exp2 as *const () as usize },
+HleExport { name: "sin", address: crt_sin as *const () as usize },
+HleExport { name: "cos", address: crt_cos as *const () as usize },
+HleExport { name: "tan", address: crt_tan as *const () as usize },
+HleExport { name: "asin", address: crt_asin as *const () as usize },
+HleExport { name: "acos", address: crt_acos as *const () as usize },
+HleExport { name: "atan", address: crt_atan as *const () as usize },
+HleExport { name: "atan2", address: crt_atan2 as *const () as usize },
+HleExport { name: "atanf", address: crt_atanf as *const () as usize },
+HleExport { name: "sinhf", address: crt_sinhf as *const () as usize },
+HleExport { name: "cbrtf", address: crt_cbrtf as *const () as usize },
+HleExport { name: "erff", address: crt_erff as *const () as usize },
+HleExport { name: "fmod", address: crt_fmod as *const () as usize },
+HleExport { name: "frexp", address: crt_frexp as *const () as usize },
+HleExport { name: "ldexp", address: crt_ldexp as *const () as usize },
+HleExport { name: "modf", address: crt_modf as *const () as usize },
+HleExport { name: "modff", address: crt_modff as *const () as usize },
+HleExport { name: "lroundf", address: crt_lroundf as *const () as usize },
+HleExport { name: "nextafterf", address: crt_nextafterf as *const () as usize },
+HleExport { name: "nexttowardf", address: crt_nexttowardf as *const () as usize },
+HleExport { name: "remainderf", address: crt_remainderf as *const () as usize },
+HleExport { name: "_isnan", address: crt_isnan as *const () as usize },
+HleExport { name: "_dtest", address: crt_dtest as *const () as usize },
+HleExport { name: "_fdtest", address: crt_fdtest as *const () as usize },
+HleExport { name: "_fdsign", address: crt_fdsign as *const () as usize },
+HleExport { name: "GetCurrentThreadStackLimits", address: GetCurrentThreadStackLimits as *const () as usize },
+HleExport { name: "strncat", address: crt_strncat as *const () as usize },
+HleExport { name: "strpbrk", address: crt_strpbrk as *const () as usize },
+HleExport { name: "strtok", address: crt_strtok as *const () as usize },
 HleExport { name: "RtlVirtualUnwind", address: RtlVirtualUnwind as *const () as usize },
 ],
 }
@@ -942,3 +1285,51 @@ pub extern "win64" fn crt_strtol(s:*const i8,e:*mut *mut i8,b:i32)->i32{if s.is_
 pub extern "win64" fn crt_strtoul(s:*const i8,e:*mut *mut i8,b:i32)->u32{if s.is_null(){0}else{unsafe{(libc::strtoul(s,e,b).min(u32::MAX as u64)) as u32}}}
 pub extern "win64" fn crt_strtod(s:*const i8,e:*mut *mut i8)->f64{if s.is_null(){0.0}else{unsafe{libc::strtod(s,e)}}}
 pub extern "win64" fn crt_strtof(s:*const i8,e:*mut *mut i8)->f32{if s.is_null(){0.0}else{unsafe{libc::strtof(s,e)}}}
+
+pub extern "win64" fn crt_ceilf(x: f32) -> f32 { x.ceil() }
+pub extern "win64" fn crt_log(x: f64) -> f64 { x.ln() }
+pub extern "win64" fn crt_log2(x: f64) -> f64 { x.log2() }
+pub extern "win64" fn crt_log2f(x: f32) -> f32 { x.log2() }
+pub extern "win64" fn crt_logf(x: f32) -> f32 { x.ln() }
+pub extern "win64" fn crt_exp(x: f64) -> f64 { x.exp() }
+pub extern "win64" fn crt_exp2(x: f64) -> f64 { x.exp2() }
+pub extern "win64" fn crt_sin(x: f64) -> f64 { x.sin() }
+pub extern "win64" fn crt_cos(x: f64) -> f64 { x.cos() }
+pub extern "win64" fn crt_tan(x: f64) -> f64 { x.tan() }
+pub extern "win64" fn crt_asin(x: f64) -> f64 { x.asin() }
+pub extern "win64" fn crt_acos(x: f64) -> f64 { x.acos() }
+pub extern "win64" fn crt_atan(x: f64) -> f64 { x.atan() }
+pub extern "win64" fn crt_atan2(y: f64, x: f64) -> f64 { y.atan2(x) }
+pub extern "win64" fn crt_atanf(x: f32) -> f32 { x.atan() }
+pub extern "win64" fn crt_sinhf(x: f32) -> f32 { x.sinh() }
+pub extern "win64" fn crt_cbrtf(x: f32) -> f32 { x.cbrt() }
+pub extern "win64" fn crt_erff(x: f32) -> f32 { unsafe { erff(x) } }
+pub extern "win64" fn crt_fmod(x: f64, y: f64) -> f64 { x % y }
+pub extern "win64" fn crt_frexp(x: f64, e: *mut i32) -> f64 { let mut v = 0; let r = unsafe { frexp(x, &mut v) }; if !e.is_null() { unsafe { *e = v }; } r }
+pub extern "win64" fn crt_ldexp(x: f64, e: i32) -> f64 { unsafe { ldexp(x, e) } }
+pub extern "win64" fn crt_modf(x: f64, i: *mut f64) -> f64 { let mut v = 0.0; let r = unsafe { modf(x, &mut v) }; if !i.is_null() { unsafe { *i = v }; } r }
+pub extern "win64" fn crt_modff(x: f32, i: *mut f32) -> f32 { let mut v = 0.0; let r = unsafe { modff(x, &mut v) }; if !i.is_null() { unsafe { *i = v }; } r }
+pub extern "win64" fn crt_lroundf(x: f32) -> i32 { x.round() as i32 }
+pub extern "win64" fn crt_nextafterf(x: f32, y: f32) -> f32 { unsafe { nextafterf(x, y) } }
+pub extern "win64" fn crt_nexttowardf(x: f32, y: f64) -> f32 { unsafe { nextafterf(x, y as f32) } }
+pub extern "win64" fn crt_remainderf(x: f32, y: f32) -> f32 { unsafe { remainderf(x, y) } }
+pub extern "win64" fn crt_isnan(x: f64) -> i32 { i32::from(x.is_nan()) }
+pub extern "win64" fn crt_dtest(p: *const f64) -> i16 { if p.is_null() { 0 } else { let x = unsafe { *p }; if x.is_nan() { 2 } else if x.is_infinite() { 1 } else if x == 0.0 { 0 } else if x.is_subnormal() { -2 } else { -1 } } }
+pub extern "win64" fn crt_fdtest(p: *const f32) -> i16 { if p.is_null() { 0 } else { let x = unsafe { *p }; if x.is_nan() { 2 } else if x.is_infinite() { 1 } else if x == 0.0 { 0 } else if x.is_subnormal() { -2 } else { -1 } } }
+pub extern "win64" fn crt_fdsign(x: f32) -> i32 { i32::from(x.is_sign_negative()) }
+pub extern "win64" fn GetCurrentThreadStackLimits(lo: *mut usize, hi: *mut usize) {
+    let (h, l): (usize, usize);
+    unsafe { core::arch::asm!("mov {}, gs:[0x08]", out(reg) h); core::arch::asm!("mov {}, gs:[0x10]", out(reg) l); }
+    if !lo.is_null() { unsafe { *lo = l }; }
+    if !hi.is_null() { unsafe { *hi = h }; }
+}
+
+unsafe extern "C" {
+    fn erff(x: f32) -> f32;
+    fn frexp(x: f64, e: *mut i32) -> f64;
+    fn ldexp(x: f64, e: i32) -> f64;
+    fn modf(x: f64, i: *mut f64) -> f64;
+    fn modff(x: f32, i: *mut f32) -> f32;
+    fn nextafterf(x: f32, y: f32) -> f32;
+    fn remainderf(x: f32, y: f32) -> f32;
+}

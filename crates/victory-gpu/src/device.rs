@@ -155,20 +155,19 @@ pub extern "win64" fn create(
         tracing::error!(error = %e, "failed to initialize Vulkan 1.3 device");
         return E_INVALIDARG;
     }
-    if *iid == LEVEL_IIDS[8] {
+    if is_newer_interface(iid) {
         NEWER.store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    #[cfg(not(windows))]
-    if let Err(e) = crate::vulkan::context() {
-        tracing::error!(error = %e, "failed to initialize Vulkan 1.3 device");
-        return E_INVALIDARG;
-    }
-    #[cfg(not(windows))]
-    if let Err(e) = crate::vulkan::context() {
-        tracing::error!(error = %e, "failed to initialize Vulkan 1.3 device");
-        return E_INVALIDARG;
-    }
-    object::answer(object::DEVICE, iid, Some(device()), out)
+    let result = object::answer(object::DEVICE, iid, Some(device()), out);
+
+    tracing::info!(
+        result = format_args!("{result:#010x}"),
+        device = ?device(),
+        out = ?unsafe { out.read() },
+        "D3D12 device interface returned"
+    );
+
+    result
 }
 
 /// Set when the title creates the device as `ID3D12Device11`. Its lists and
@@ -181,6 +180,10 @@ static NEWER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new
 
 pub(crate) fn newer() -> bool {
     NEWER.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn is_newer_interface(iid: *const Iid) -> bool {
+    object::is(iid, &LEVEL_IIDS[8..])
 }
 
 /// The device, or its DXGI side.
@@ -392,7 +395,9 @@ extern "win64" fn unknown_pipeline<const SLOT: usize>(
             let mut bytes = [0u8; 128];
             (at != 0 && crate::host::read_into(at as *const u8, &mut bytes)).then(|| {
                 bytes
-                    .as_chunks::<8>().0.iter()
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
                     .map(|c| c.iter().rev().fold(0u64, |v, &b| v << 8 | u64::from(b)))
                     .collect()
             })
@@ -400,9 +405,7 @@ extern "win64" fn unknown_pipeline<const SLOT: usize>(
         #[cfg(not(windows))]
         let words = |_: usize| None::<Vec<u64>>;
         let description = words(desc as usize);
-        let first = description
-            .as_ref()
-            .and_then(|w| words(w[0] as usize));
+        let first = description.as_ref().and_then(|w| words(w[0] as usize));
         tracing::warn!(
             slot = format_args!("{:#x}", SLOT),
             calls,
@@ -528,6 +531,13 @@ mod tests {
         // A Device8 method we have not written fails without crashing.
         let missing = slot::<extern "win64" fn() -> HRESULT>(device, 0x228);
         assert_eq!(missing(), E_NOTIMPL);
+    }
+
+    #[test]
+    fn device11_identifies_the_newer_child_layouts() {
+        assert!(is_newer_interface(&LEVEL_IIDS[8]));
+        assert!(!is_newer_interface(&LEVEL_IIDS[7]));
+        assert!(!is_newer_interface(&IID));
     }
 
     /// A device child, and the DXGI device, hand out the device as any

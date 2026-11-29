@@ -42,10 +42,30 @@ extern "win64" fn create_device(
     iid: *const Iid,
     out: *mut *const Object,
 ) -> HRESULT {
+    tracing::info!(
+        ?parameters,
+        ?iid,
+        ?out,
+        "D3D12XboxCreateDevice entered"
+    );
+
     victory_gpu::resource::use_allocator(linux_alloc, linux_free);
     victory_gpu::resource::use_page_mapper(super::xmem_linux::map_alias);
     victory_gpu::resource::use_many_page_mapper(super::xmem_linux::map_aliases);
-    device::create(adapter, parameters, iid, out)
+
+    let result = device::create(adapter, parameters, iid, out);
+
+    tracing::info!(
+        result = format_args!("{result:#010x}"),
+        device_out = if out.is_null() {
+            0
+        } else {
+            unsafe { *out as usize }
+        },
+        "D3D12XboxCreateDevice returned"
+    );
+
+    result
 }
 
 /// A host GPU failure ends the run like a crash: reported to the crash log,

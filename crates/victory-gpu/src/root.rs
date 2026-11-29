@@ -141,13 +141,12 @@ pub extern "win64" fn serialize(
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
-    static FUNCTION: OnceLock<Option<usize>> = OnceLock::new();
-    let Some(address) = host_export(&FUNCTION, c"D3D12SerializeRootSignature") else {
-        tracing::warn!("no host d3d12.dll to serialize root signatures");
-        return E_NOTIMPL;
-    };
     let desc = without_console_flags(desc);
     clear(error);
+    #[cfg(not(windows))]
+    return native::ser(VersionedDesc { version, desc }, blob);
+    static FUNCTION: OnceLock<Option<usize>> = OnceLock::new();
+    let Some(address) = host_export(&FUNCTION, c"D3D12SerializeRootSignature") else { return E_NOTIMPL; };
     // SAFETY: the export has this signature; it takes what the title passed.
     let hr =
         unsafe { std::mem::transmute::<usize, Serialize>(address)(&desc, version, blob, error) };
@@ -165,16 +164,12 @@ pub extern "win64" fn serialize_versioned(
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
-    static FUNCTION: OnceLock<Option<usize>> = OnceLock::new();
-    let Some(address) = host_export(&FUNCTION, c"D3D12SerializeVersionedRootSignature") else {
-        tracing::warn!("no host d3d12.dll to serialize root signatures");
-        return E_NOTIMPL;
-    };
-    let desc = VersionedDesc {
-        desc: without_console_flags(desc.desc),
-        ..desc
-    };
+    let desc = VersionedDesc { desc: without_console_flags(desc.desc), ..desc };
     clear(error);
+    #[cfg(not(windows))]
+    return native::ser(desc, blob);
+    static FUNCTION: OnceLock<Option<usize>> = OnceLock::new();
+    let Some(address) = host_export(&FUNCTION, c"D3D12SerializeVersionedRootSignature") else { return E_NOTIMPL; };
     // SAFETY: the export has this signature; it takes what the title passed.
     let hr =
         unsafe { std::mem::transmute::<usize, SerializeVersioned>(address)(&desc, blob, error) };
@@ -201,6 +196,8 @@ pub extern "win64" fn create_deserializer(
     if blob.is_null() || size == 0 || iid.is_null() || out.is_null() {
         return E_INVALIDARG;
     }
+    #[cfg(not(windows))]
+    return native::deser(unsafe { std::slice::from_raw_parts(blob, size) }, iid, out);
     static FUNCTION: OnceLock<Option<usize>> = OnceLock::new();
     let Some(address) = host_export(&FUNCTION, c"D3D12CreateRootSignatureDeserializer") else {
         tracing::warn!("no host d3d12.dll to deserialize root signatures");
@@ -656,5 +653,121 @@ mod tests {
         );
         assert!(out.is_null());
         slot::<extern "win64" fn(This) -> u32>(blob, 0x10)(blob);
+    }
+}
+
+#[cfg(not(windows))]
+pub(super) mod native {
+    use super::*;
+    use crate::object::S_OK;
+
+    const BLOB_IIDS: [Iid; 2] = [
+        guid(0x8ba5fb08, 0x5195, 0x40e2, [0xac, 0x58, 0x0d, 0x98, 0x9c, 0x3a, 0x01, 0x02]),
+        PAGEABLE_IIDS[2],
+    ];
+    const V0_IID: Iid = guid(0x34ab647b, 0x3cc8, 0x46ac, [0x84, 0x1b, 0xc0, 0x96, 0x56, 0x45, 0xc0, 0x46]);
+    const V1_IID: Iid = guid(0x7f91ce67, 0x090c, 0x4bb7, [0xb7, 0x8e, 0xed, 0x8f, 0xf2, 0xe3, 0x1d, 0xa0]);
+
+    #[repr(C)]
+    struct RootBlob { object: Object, data: Vec<u8> }
+    extern "win64" fn bq(t: This, i: *const Iid, o: *mut This) -> HRESULT {
+        object::answer(ROOT_SIGNATURE, i, object::is(i, &BLOB_IIDS).then_some(t), o)
+    }
+    extern "win64" fn br(t: This) -> u32 { object::release_boxed::<RootBlob>(t) }
+    extern "win64" fn bp(t: This) -> *mut c_void {
+        unsafe { (&*(t.cast::<RootBlob>())).data.as_ptr().cast_mut().cast() }
+    }
+    extern "win64" fn bs(t: This) -> usize {
+        unsafe { (&*(t.cast::<RootBlob>())).data.len() }
+    }
+    static BLOB_FNS: Table<8> = {
+        let mut f = object::missing_table::<ROOT_SIGNATURE, 8>();
+        f[0] = bq as _; f[2] = br as _; f[3] = bp as _; f[4] = bs as _;
+        Table(f)
+    };
+
+    #[repr(C)] #[derive(Clone, Copy)]
+    struct RP { kind: u32, _p: u32, pay: [u64; 2], vis: u32, _p2: u32 }
+
+    pub(crate) fn ser(vd: VersionedDesc, blob: *mut *mut c_void) -> HRESULT {
+        if blob.is_null() { return E_INVALIDARG; }
+        let mut out = b"VRS0".to_vec();
+        for x in [vd.version, vd.desc.parameter_count, vd.desc.sampler_count, vd.desc.flags] {
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        let (pc, sc, rs) = (vd.desc.parameter_count as usize, vd.desc.sampler_count as usize, if vd.version >= 2 { 32 } else { 24 });
+        if pc > 0 && !vd.desc.parameters.is_null() {
+            for p in unsafe { std::slice::from_raw_parts(vd.desc.parameters.cast::<RP>(), pc) } {
+                out.extend_from_slice(unsafe { std::slice::from_raw_parts((p as *const RP).cast::<u8>(), 32) });
+                let rc = (p.pay[0] & 0xffff_ffff) as usize;
+                if p.kind == 0 && rc > 0 && p.pay[1] != 0 {
+                    out.extend_from_slice(unsafe { std::slice::from_raw_parts(p.pay[1] as *const u8, rc * rs) });
+                }
+            }
+        }
+        if sc > 0 && !vd.desc.samplers.is_null() {
+            out.extend_from_slice(unsafe { std::slice::from_raw_parts(vd.desc.samplers.cast::<u8>(), sc * 52) });
+        }
+        unsafe { *blob = Box::into_raw(Box::new(RootBlob { object: Object::new(&BLOB_FNS), data: out })).cast() };
+        S_OK
+    }
+
+    #[repr(C)]
+    struct Deser { object: Object, v0: bool, vd: VersionedDesc, params: Vec<RP>, ranges: Vec<Vec<u8>>, samplers: Vec<u8> }
+    extern "win64" fn dq(t: This, i: *const Iid, o: *mut This) -> HRESULT {
+        object::answer(ROOT_SIGNATURE, i, object::is(i, &[V0_IID, V1_IID, PAGEABLE_IIDS[2]]).then_some(t), o)
+    }
+    extern "win64" fn dr(t: This) -> u32 { object::release_boxed::<Deser>(t) }
+    extern "win64" fn dg(t: This) -> *const c_void {
+        let d = unsafe { &*(t.cast::<Deser>()) };
+        if d.v0 { (&d.vd.desc as *const Desc).cast() } else { (&d.vd as *const VersionedDesc).cast() }
+    }
+    extern "win64" fn da(t: This, _: u32, o: *mut *const VersionedDesc) -> HRESULT {
+        if o.is_null() { return E_INVALIDARG; }
+        unsafe { *o = &(&*(t.cast::<Deser>())).vd };
+        S_OK
+    }
+    static DESER_FNS: Table<8> = {
+        let mut f = object::missing_table::<ROOT_SIGNATURE, 8>();
+        f[0] = dq as _; f[2] = dr as _; f[3] = dg as _; f[4] = da as _;
+        Table(f)
+    };
+
+    pub(crate) fn deser(b: &[u8], iid: *const Iid, out: *mut *mut c_void) -> HRESULT {
+        if b.len() < 20 || &b[0..4] != b"VRS0" { return E_INVALIDARG; }
+        let u = |o: usize| u32::from_le_bytes(b[o..o+4].try_into().unwrap());
+        let (ver, pc, sc, flags) = (u(4), u(8) as usize, u(12) as usize, u(16));
+        let (rs, mut cur, mut params, mut ranges) = (if ver >= 2 { 32 } else { 24 }, 20, Vec::with_capacity(pc), Vec::new());
+        for _ in 0..pc {
+            if cur + 32 > b.len() { return E_INVALIDARG; }
+            let mut rp: RP = unsafe { std::ptr::read_unaligned(b.as_ptr().add(cur).cast()) }; cur += 32;
+            if rp.kind == 0 {
+                let len = (rp.pay[0] & 0xffff_ffff) as usize * rs;
+                if cur + len > b.len() { return E_INVALIDARG; }
+                let rv = b[cur..cur+len].to_vec(); cur += len;
+                rp.pay[1] = if rv.is_empty() { 0 } else { rv.as_ptr() as u64 };
+                ranges.push(rv);
+            }
+            params.push(rp);
+        }
+        if cur + sc * 52 > b.len() { return E_INVALIDARG; }
+        let samplers = b[cur..cur + sc * 52].to_vec();
+        let d = Box::new(Deser {
+            object: Object::new(&DESER_FNS),
+            v0: unsafe { *iid } == V0_IID,
+            vd: VersionedDesc {
+                version: ver,
+                desc: Desc {
+                    parameter_count: pc as u32,
+                    parameters: if params.is_empty() { std::ptr::null() } else { params.as_ptr().cast() },
+                    sampler_count: sc as u32,
+                    samplers: if samplers.is_empty() { std::ptr::null() } else { samplers.as_ptr().cast() },
+                    flags,
+                },
+            },
+            params, ranges, samplers,
+        });
+        unsafe { *out = Box::into_raw(d).cast() };
+        S_OK
     }
 }

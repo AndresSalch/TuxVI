@@ -61,7 +61,23 @@ pub fn install_crash_handler() {
             }
         }
         let addr0 = if signum == libc::SIGSEGV { unsafe { (*info).si_addr() as usize } } else { rip0 };
-        eprintln!("=== REAL FIRST-CHANCE SIGNAL {signum} RIP={rip0:#x} ADDR={addr0:#x} ===");
+        let g = unsafe { &(*context).uc_mcontext.gregs };
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+        eprintln!("=== REAL FIRST-CHANCE SIGNAL {signum} TID={tid} RIP={rip0:#x} ADDR={addr0:#x} RAX={:#x} RBX={:#x} RCX={:#x} RDX={:#x} RSI={:#x} RDI={:#x} R8={:#x} R9={:#x} ===",
+            g[libc::REG_RAX as usize], g[libc::REG_RBX as usize], g[libc::REG_RCX as usize], g[libc::REG_RDX as usize],
+            g[libc::REG_RSI as usize], g[libc::REG_RDI as usize], g[libc::REG_R8 as usize], g[libc::REG_R9 as usize]);
+        if signum == libc::SIGSEGV {
+            for offset in [0x00usize, 0x08, 0x10, 0x18, 0x20, 0x28, 0x30, 0x38, 0x40, 0x48] {
+                let value = unsafe { std::ptr::read_volatile((0x1475ddba0 + offset) as *const usize) };
+                eprintln!("POOL_OBJECT +{offset:#x}={value:#x}");
+            }
+            let rsp = unsafe { (*context).uc_mcontext.gregs[libc::REG_RSP as usize] as usize };
+            for i in 0..24 {
+                let value = unsafe { std::ptr::read_volatile((rsp + i * 8) as *const usize) };
+                eprintln!("HASH_FAULT_STACK +{:#x}={value:#x}", i * 8);
+            }
+            unsafe { libc::_exit(128 + signum) };
+        }
         let address = addr0;
         let rip = rip0;
         let rsp = unsafe { (*context).uc_mcontext.gregs[libc::REG_RSP as usize] as usize };
@@ -75,6 +91,27 @@ Mapped region: {}
 ",
             signum, address, rip, rsp, locate(rip)
         );
+        if (0x140000000..0x150000000).contains(&rip0) {
+            for base in [0x1471c1560usize, 0x1475ddba0] {
+                for offset in [0x20usize, 0x28, 0x30, 0x78, 0x80, 0x98, 0x130, 0x138, 0x140, 0x1230, 0x1240, 0x1248, 0x1260, 0x1280] {
+                    let value = unsafe { std::ptr::read_volatile((base + offset) as *const usize) };
+                    log.push_str(&format!("  [{base:#x}+{offset:#x}] = {value:#x}\n"));
+                }
+            }
+            let root = unsafe { std::ptr::read_volatile(0x1471c27e0 as *const usize) };
+            if (0x1000_0000_00..0xf000_0000_00).contains(&root) {
+                for offset in (0..0x80).step_by(8) {
+                    let value = unsafe { std::ptr::read_volatile((root + offset) as *const usize) };
+                    log.push_str(&format!("  [{root:#x}+{offset:#x}] = {value:#x}\n"));
+                }
+            }
+            for base in [0x1471c27e0usize, 0x14aad45b0] {
+                for offset in [0usize, 8, 0x10, 0x18, 0x20, 0x28, 0x30, 0x38] {
+                    let value = unsafe { std::ptr::read_volatile((base + offset) as *const usize) };
+                    log.push_str(&format!("  [{base:#x}+{offset:#x}] = {value:#x}\n"));
+                }
+            }
+        }
 
         if rip > 0x10000 && locate(rip).contains(" r") {
             let bytes = unsafe { std::slice::from_raw_parts((rip - 16) as *const u8, 32) };
@@ -83,7 +120,7 @@ Mapped region: {}
         }
 
         if rsp > 0x10000 && locate(rsp).contains(" r") {
-            let st = unsafe { std::slice::from_raw_parts(rsp as *const usize, 48) };
+            let st = unsafe { std::slice::from_raw_parts(rsp as *const usize, 160) };
             for (i, &v) in st.iter().enumerate() {
                 let mut extra = String::new();
                 if v > 0x10000 && v < 0x7fff_ffff_ffff && locate(v).contains(" r") {
@@ -98,7 +135,7 @@ Mapped region: {}
             }
         }
         log_crash(&log);
-        unsafe { libc::_exit(128 + signum) };
+        if signum != libc::SIGUSR2 { unsafe { libc::_exit(128 + signum) }; }
     }
 
     let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
@@ -110,6 +147,7 @@ Mapped region: {}
         sigaction(libc::SIGSEGV, &sa, std::ptr::null_mut());
         sigaction(libc::SIGILL, &sa, std::ptr::null_mut());
         sigaction(libc::SIGTRAP, &sa, std::ptr::null_mut());
+        sigaction(libc::SIGUSR2, &sa, std::ptr::null_mut());
     }
 }
 

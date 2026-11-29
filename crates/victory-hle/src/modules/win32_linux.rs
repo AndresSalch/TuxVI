@@ -1,6 +1,6 @@
 #![allow(non_snake_case, non_camel_case_types, clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_int, c_void};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -106,6 +106,7 @@ pub extern "win64" fn CreateFileW(
             h
         }
         Err(_) => {
+            tracing::info!(raw = %wide_to_string(name), resolved = %path.display(), "CreateFileW missing");
             super::ucrt_linux::SetLastError(2);
             -1
         }
@@ -127,30 +128,73 @@ pub extern "win64" fn CreateFileA(
     CreateFileW(wide.as_ptr(), access, share, sec, disp, flags, tmpl)
 }
 
-pub extern "win64" fn ReadFile(h: isize, buf: *mut u8, len: u32, read_out: *mut u32, _ov: *mut c_void) -> i32 {
-    let mut map = handles().lock().unwrap();
-    let Some(file) = map.get_mut(&h) else { return 0 };
+#[repr(C)]
+pub struct Overlapped { pub internal: usize, pub internal_high: usize, pub offset: u32, pub offset_high: u32, pub event: isize }
+
+pub extern "win64" fn ReadFile(h: isize, buf: *mut u8, len: u32, read_out: *mut u32, ov: *mut Overlapped) -> i32 {
+    use std::os::unix::fs::FileExt;
+    let file = {
+        let map = handles().lock().unwrap();
+        let Some(f) = map.get(&h) else { return 0 };
+        let Ok(cloned) = f.try_clone() else { return 0 };
+        cloned
+    };
     let slice = unsafe { std::slice::from_raw_parts_mut(buf, len as usize) };
-    match file.read(slice) {
+    let res = if let Some(ov_ref) = unsafe { ov.as_ref() } {
+        let off = (u64::from(ov_ref.offset_high) << 32) | u64::from(ov_ref.offset);
+        file.read_at(slice, off)
+    } else {
+        (&file).read(slice)
+    };
+    match res {
         Ok(n) => {
             if !read_out.is_null() { unsafe { *read_out = n as u32 }; }
+            if let Some(ov_mut) = unsafe { ov.as_mut() } {
+                ov_mut.internal = 0;
+                ov_mut.internal_high = n;
+                if ov_mut.event != 0 { SetEvent(ov_mut.event); }
+            }
             1
         }
         Err(_) => 0,
     }
 }
 
-pub extern "win64" fn WriteFile(h: isize, buf: *const u8, len: u32, written_out: *mut u32, _ov: *mut c_void) -> i32 {
-    let mut map = handles().lock().unwrap();
-    let Some(file) = map.get_mut(&h) else { return 0 };
+pub extern "win64" fn WriteFile(h: isize, buf: *const u8, len: u32, written_out: *mut u32, ov: *mut Overlapped) -> i32 {
+    use std::os::unix::fs::FileExt;
+    let file = {
+        let map = handles().lock().unwrap();
+        let Some(f) = map.get(&h) else { return 0 };
+        let Ok(cloned) = f.try_clone() else { return 0 };
+        cloned
+    };
     let slice = unsafe { std::slice::from_raw_parts(buf, len as usize) };
-    match file.write(slice) {
+    let res = if let Some(ov_ref) = unsafe { ov.as_ref() } {
+        let off = (u64::from(ov_ref.offset_high) << 32) | u64::from(ov_ref.offset);
+        file.write_at(slice, off)
+    } else {
+        (&file).write(slice)
+    };
+    match res {
         Ok(n) => {
             if !written_out.is_null() { unsafe { *written_out = n as u32 }; }
+            if let Some(ov_mut) = unsafe { ov.as_mut() } {
+                ov_mut.internal = 0;
+                ov_mut.internal_high = n;
+                if ov_mut.event != 0 { SetEvent(ov_mut.event); }
+            }
             1
         }
         Err(_) => 0,
     }
+}
+
+pub extern "win64" fn GetOverlappedResult(_h: isize, ov: *const Overlapped, bytes: *mut u32, _wait: i32) -> i32 {
+    if let Some(ov_ref) = unsafe { ov.as_ref() } {
+        if !bytes.is_null() { unsafe { *bytes = ov_ref.internal_high as u32 }; }
+        return 1;
+    }
+    0
 }
 
 pub extern "win64" fn SetFilePointerEx(h: isize, dist: i64, new_pos: *mut i64, method: u32) -> i32 {
@@ -203,6 +247,25 @@ pub extern "win64" fn CreateDirectoryW(name: *const u16, _sec: *mut c_void) -> i
 }
 
 // --- Sync, Events, Threads & Math ---
+#[repr(C)] pub struct WinRect { pub left: i32, pub top: i32, pub right: i32, pub bottom: i32 }
+#[repr(C)] pub struct MonitorInfo { pub cb_size: u32, pub rc_monitor: WinRect, pub rc_work: WinRect, pub flags: u32 }
+pub extern "win64" fn GetDesktopWindow() -> isize { 0x10001 }
+pub extern "win64" fn MonitorFromWindow(_hwnd: isize, _flags: u32) -> isize { 0x20001 }
+pub extern "win64" fn GetMonitorInfoW(_hmon: isize, mi: *mut MonitorInfo) -> i32 {
+    if !mi.is_null() {
+        unsafe {
+            (*mi).rc_monitor = WinRect { left: 0, top: 0, right: 1920, bottom: 1080 };
+            (*mi).rc_work = WinRect { left: 0, top: 0, right: 1920, bottom: 1080 };
+            (*mi).flags = 1;
+        }
+    }
+    1
+}
+pub extern "win64" fn GetMonitorInfoA(hmon: isize, mi: *mut MonitorInfo) -> i32 { GetMonitorInfoW(hmon, mi) }
+#[inline(never)]
+#[inline(never)]
+pub extern "win64" fn RaiseException(_code: u32, _flags: u32, _n_args: u32, _args: *const usize) {
+}
 pub extern "win64" fn Sleep(ms: u32) {
     std::thread::sleep(std::time::Duration::from_millis(ms as u64));
 }
@@ -234,7 +297,10 @@ pub extern "win64" fn SleepConditionVariableCS(cv: *mut usize, cs: *mut usize, m
     let epoch = *g;
     super::ucrt_linux::LeaveCriticalSection(cs);
     let ok = if ms == u32::MAX {
-        while *g == epoch { g = obj.1.wait(g).unwrap_or_else(|e| e.into_inner()); }
+        while *g == epoch {
+            let (ng, _) = obj.1.wait_timeout(g, std::time::Duration::from_millis(250)).unwrap_or_else(|e| e.into_inner());
+            g = ng;
+        }
         true
     } else {
         let dur = std::time::Duration::from_millis(ms as u64);
@@ -257,7 +323,10 @@ pub extern "win64" fn SleepConditionVariableSRW(cv: *mut usize, lock: *mut usize
         super::ucrt_linux::ReleaseSRWLockExclusive(lock);
     }
     let ok = if ms == u32::MAX {
-        while *g == epoch { g = obj.1.wait(g).unwrap_or_else(|e| e.into_inner()); }
+        while *g == epoch {
+            let (ng, _) = obj.1.wait_timeout(g, std::time::Duration::from_millis(250)).unwrap_or_else(|e| e.into_inner());
+            g = ng;
+        }
         true
     } else {
         let dur = std::time::Duration::from_millis(ms as u64);
@@ -282,6 +351,58 @@ static EVENT_MAP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap
 fn event_map() -> &'static std::sync::Mutex<std::collections::HashMap<isize, std::sync::Arc<WinEvent>>> {
 EVENT_MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
+static THREAD_DONE: OnceLock<Mutex<HashMap<isize, std::sync::Arc<WinEvent>>>> = OnceLock::new();
+fn thread_done_map() -> &'static Mutex<HashMap<isize, std::sync::Arc<WinEvent>>> {
+    THREAD_DONE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+struct ThreadDoneGuard(std::sync::Arc<WinEvent>);
+impl Drop for ThreadDoneGuard {
+    fn drop(&mut self) {
+        *self.0.state.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.0.cv.notify_all();
+    }
+}
+static UNKNOWN_WAIT_HANDLES: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
+fn unknown_wait_handle(h: isize, ms: u32) -> u32 {
+    let handles = UNKNOWN_WAIT_HANDLES.get_or_init(|| Mutex::new(HashSet::new()));
+    if handles.lock().unwrap_or_else(|e| e.into_inner()).insert(h) {
+        eprintln!("UNKNOWN_WAIT_HANDLE h={h:#x} ms={ms}");
+    }
+    super::ucrt_linux::SetLastError(6);
+    u32::MAX
+}
+fn is_wait_handle(h: isize) -> bool {
+    get_semaphore(h).is_some()
+        || thread_done_map().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&h)
+        || event_map().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&h)
+}
+fn wait_on_event(ev: std::sync::Arc<WinEvent>, ms: u32) -> u32 {
+    let mut g = ev.state.lock().unwrap_or_else(|e| e.into_inner());
+    if *g {
+        if !ev.manual { *g = false; }
+        return 0;
+    }
+    if ms == 0 { return 0x102; }
+    if ms == u32::MAX {
+        while !*g {
+            let (ng, _) = ev.cv.wait_timeout(g, std::time::Duration::from_millis(250)).unwrap_or_else(|e| e.into_inner());
+            g = ng;
+        }
+        if !ev.manual { *g = false; }
+        0
+    } else {
+        let dur = std::time::Duration::from_millis(ms as u64);
+        let (mut ng, res) = ev.cv.wait_timeout_while(g, dur, |s| !*s).unwrap_or_else(|e| e.into_inner());
+        if *ng {
+            if !ev.manual { *ng = false; }
+            0
+        } else if res.timed_out() {
+            0x102
+        } else {
+            0
+        }
+    }
+}
 pub extern "win64" fn CreateEventW(_sec: *mut c_void, manual: i32, init: i32, _name: *const u16) -> isize {
 let h = NEXT_HANDLE.fetch_add(4, std::sync::atomic::Ordering::Relaxed);
 let ev = std::sync::Arc::new(WinEvent {
@@ -294,6 +415,60 @@ h
 }
 pub extern "win64" fn CreateEventA(sec: *mut c_void, manual: i32, init: i32, _name: *const i8) -> isize {
 CreateEventW(sec, manual, init, std::ptr::null())
+}
+fn addr_wait_sync() -> &'static (std::sync::Mutex<()>, std::sync::Condvar) {
+    static SYNC: OnceLock<(std::sync::Mutex<()>, std::sync::Condvar)> = OnceLock::new();
+    SYNC.get_or_init(|| (std::sync::Mutex::new(()), std::sync::Condvar::new()))
+}
+unsafe fn read_addr_val(addr: *const u8, size: usize) -> u64 {
+    use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
+    unsafe {
+        match size {
+            1 => (*(addr as *const AtomicU8)).load(Ordering::Acquire) as u64,
+            2 => (*(addr as *const AtomicU16)).load(Ordering::Acquire) as u64,
+            4 => (*(addr as *const AtomicU32)).load(Ordering::Acquire) as u64,
+            8 => (*(addr as *const AtomicU64)).load(Ordering::Acquire),
+            _ => 0,
+        }
+    }
+}
+#[inline(never)]
+pub extern "win64" fn WaitOnAddress(addr: *const u8, cmp: *const u8, size: usize, timeout_ms: u32) -> i32 {
+    if addr.is_null() || cmp.is_null() || !matches!(size, 1 | 2 | 4 | 8) {
+        unsafe { *libc::__errno_location() = libc::EINVAL; }
+        return 0;
+    }
+    let target = unsafe { read_addr_val(cmp, size) };
+    if unsafe { read_addr_val(addr, size) } != target {
+        return 1;
+    }
+    let (lock, cv) = addr_wait_sync();
+    let deadline = (timeout_ms != u32::MAX).then(|| std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if unsafe { read_addr_val(addr, size) } != target {
+            return 1;
+        }
+        let step = match deadline {
+            Some(dl) => {
+                let now = std::time::Instant::now();
+                if now >= dl {
+                    unsafe { *libc::__errno_location() = libc::ETIMEDOUT; }
+                    return 0;
+                }
+                (dl - now).min(std::time::Duration::from_millis(1))
+            }
+            None => std::time::Duration::from_millis(1),
+        };
+        let (g, _) = cv.wait_timeout(guard, step).unwrap_or_else(|e| e.into_inner());
+        guard = g;
+    }
+}
+pub extern "win64" fn WakeByAddressSingle(_addr: *const u8) {
+    addr_wait_sync().1.notify_all();
+}
+pub extern "win64" fn WakeByAddressAll(_addr: *const u8) {
+    addr_wait_sync().1.notify_all();
 }
 pub extern "win64" fn CreateEventExW(sec: *mut c_void, name: *const u16, flags: u32, _access: u32) -> isize {
 CreateEventW(sec, i32::from((flags & 1) != 0), i32::from((flags & 2) != 0), name)
@@ -315,39 +490,71 @@ if let Some(ev) = event_map().lock().unwrap_or_else(|e| e.into_inner()).get(&h).
 }
 1
 }
+struct WinSema { count: Mutex<isize>, cv: std::sync::Condvar }
+static SEMA_MAP: std::sync::OnceLock<Mutex<HashMap<isize, std::sync::Arc<WinSema>>>> = std::sync::OnceLock::new();
+fn semaphore_map() -> &'static Mutex<HashMap<isize, std::sync::Arc<WinSema>>> {
+    SEMA_MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+fn get_semaphore(h: isize) -> Option<std::sync::Arc<WinSema>> {
+    semaphore_map().lock().unwrap_or_else(|e| e.into_inner()).get(&h).cloned()
+}
+pub extern "win64" fn CreateSemaphoreW(_sec: *mut c_void, init: i32, _max: i32, _name: *const u16) -> isize {
+    let h = NEXT_HANDLE.fetch_add(4, std::sync::atomic::Ordering::Relaxed);
+    let sem = std::sync::Arc::new(WinSema {
+        count: Mutex::new(init as isize),
+        cv: std::sync::Condvar::new(),
+    });
+    semaphore_map().lock().unwrap_or_else(|e| e.into_inner()).insert(h, sem);
+    h
+}
+pub extern "win64" fn CreateSemaphoreA(sec: *mut c_void, init: i32, max: i32, _name: *const i8) -> isize {
+    CreateSemaphoreW(sec, init, max, std::ptr::null())
+}
+pub extern "win64" fn CreateSemaphoreExW(sec: *mut c_void, init: i32, max: i32, name: *const u16, _flags: u32, _access: u32) -> isize {
+    CreateSemaphoreW(sec, init, max, name)
+}
+pub extern "win64" fn ReleaseSemaphore(h: isize, rel: i32, prev: *mut i32) -> i32 {
+    if let Some(sem) = get_semaphore(h) {
+        let mut g = sem.count.lock().unwrap_or_else(|e| e.into_inner());
+        if !prev.is_null() { unsafe { *prev = *g as i32 }; }
+        *g += rel as isize;
+        sem.cv.notify_all();
+        1
+    } else {
+        0
+    }
+}
 pub extern "win64" fn WaitForSingleObject(h: isize, ms: u32) -> u32 {
-let Some(ev) = event_map().lock().unwrap_or_else(|e| e.into_inner()).get(&h).cloned() else {
-if ms != 0 && ms != u32::MAX {
-std::thread::sleep(std::time::Duration::from_millis(ms.min(5) as u64));
+if let Some(sem) = get_semaphore(h) {
+    let mut g = sem.count.lock().unwrap_or_else(|e| e.into_inner());
+    if *g > 0 { *g -= 1; return 0; }
+    if ms == 0 { return 0x102; }
+    if ms == u32::MAX {
+        while *g <= 0 {
+            let (ng, _) = sem.cv.wait_timeout(g, std::time::Duration::from_millis(250)).unwrap_or_else(|e| e.into_inner());
+            g = ng;
+        }
+        *g -= 1;
+        return 0;
+    }
+    let dur = std::time::Duration::from_millis(ms as u64);
+    let (mut ng, res) = sem.cv.wait_timeout_while(g, dur, |c| *c <= 0).unwrap_or_else(|e| e.into_inner());
+    if *ng > 0 { *ng -= 1; return 0; }
+    return if res.timed_out() { 0x102 } else { 0 };
 }
-return 0;
-};
-let mut g = ev.state.lock().unwrap_or_else(|e| e.into_inner());
-if *g {
-if !ev.manual { *g = false; }
-return 0;
-}
-if ms == 0 { return 0x102; }
-if ms == u32::MAX {
-while !*g { g = ev.cv.wait(g).unwrap_or_else(|e| e.into_inner()); }
-if !ev.manual { *g = false; }
-0
-} else {
-let dur = std::time::Duration::from_millis(ms as u64);
-let (mut ng, res) = ev.cv.wait_timeout_while(g, dur, |s| !*s).unwrap_or_else(|e| e.into_inner());
-if *ng {
-if !ev.manual { *ng = false; }
-0
-} else if res.timed_out() {
-0x102
-} else {
-0
-}
+let ev = thread_done_map().lock().unwrap_or_else(|e| e.into_inner()).get(&h).cloned()
+    .or_else(|| event_map().lock().unwrap_or_else(|e| e.into_inner()).get(&h).cloned());
+match ev {
+    Some(ev) => wait_on_event(ev, ms),
+    None => unknown_wait_handle(h, ms),
 }
 }
 pub extern "win64" fn WaitForMultipleObjects(n: u32, hs: *const isize, all: i32, ms: u32) -> u32 {
 if hs.is_null() || n == 0 { return 0; }
 let handles = unsafe { std::slice::from_raw_parts(hs, n as usize) };
+for &h in handles {
+    if !is_wait_handle(h) { return unknown_wait_handle(h, ms); }
+}
 if all != 0 {
 for &h in handles {
 let r = WaitForSingleObject(h, ms);
@@ -355,7 +562,8 @@ if r != 0 { return r; }
 }
 return 0;
 }
-let deadline = if ms == u32::MAX { None } else { Some(std::time::Instant::now() + std::time::Duration::from_millis(ms as u64)) };
+let start_t = std::time::Instant::now();
+let deadline = if ms == u32::MAX { None } else { Some(start_t + std::time::Duration::from_millis(ms as u64)) };
 loop {
 for (i, &h) in handles.iter().enumerate() {
 if WaitForSingleObject(h, 0) == 0 {
@@ -378,26 +586,78 @@ pub extern "win64" fn TlsGetValue(idx: u32) -> usize { TLS_SLOTS.with(|s| *s.bor
 pub extern "win64" fn TlsSetValue(idx: u32, val: usize) -> i32 { TLS_SLOTS.with(|s| s.borrow_mut().insert(idx, val)); 1 }
 pub extern "win64" fn TlsFree(idx: u32) -> i32 { TLS_SLOTS.with(|s| s.borrow_mut().remove(&idx)); 1 }
 
+fn thread_suspend_map() -> &'static Mutex<HashMap<isize, (std::sync::Arc<std::sync::atomic::AtomicU32>, std::sync::Arc<WinEvent>)>> {
+    static MAP: OnceLock<Mutex<HashMap<isize, (std::sync::Arc<std::sync::atomic::AtomicU32>, std::sync::Arc<WinEvent>)>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
 pub extern "win64" fn CreateThread(
     _sec: *mut c_void,
     _stack: usize,
     start: usize,
     param: usize,
-    _flags: u32,
+    flags: u32,
     tid_out: *mut u32,
 ) -> isize {
     static NEXT_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
     let tid = NEXT_TID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if !tid_out.is_null() { unsafe { *tid_out = tid }; }
+    let h = NEXT_HANDLE.fetch_add(4, std::sync::atomic::Ordering::Relaxed);
+    let suspended = (flags & 0x4) != 0;
+    let susp_cnt = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(u32::from(suspended)));
+    let resume_ev = std::sync::Arc::new(WinEvent {
+        manual: true,
+        state: std::sync::Mutex::new(!suspended),
+        cv: std::sync::Condvar::new(),
+    });
+    thread_suspend_map().lock().unwrap_or_else(|e| e.into_inner()).insert(h, (susp_cnt.clone(), resume_ev.clone()));
+    let done_ev = std::sync::Arc::new(WinEvent {
+        manual: true,
+        state: std::sync::Mutex::new(false),
+        cv: std::sync::Condvar::new(),
+    });
+    thread_done_map().lock().unwrap_or_else(|e| e.into_inner()).insert(h, done_ev.clone());
     let img_base = crate::runtime::main_image().unwrap_or(0);
-    let _ = std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn(move || {
+    let spawn_result = std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn(move || {
+        let _done = ThreadDoneGuard(done_ev);
         victory_loader::linux::LoadedImage::init_thread_teb(img_base);
+        while susp_cnt.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            let mut g = resume_ev.state.lock().unwrap_or_else(|e| e.into_inner());
+            while !*g { g = resume_ev.cv.wait(g).unwrap_or_else(|e| e.into_inner()); }
+        }
+        let _thread_notifications = victory_loader::linux::ThreadAttachGuard::new();
         if start != 0 {
+            if img_base != 0 && start == img_base + 0x22406f0 {
+                eprintln!("RENDER_TID={}", unsafe { libc::syscall(libc::SYS_gettid) });
+            }
             let func: unsafe extern "win64" fn(usize) -> u32 = unsafe { std::mem::transmute(start) };
             unsafe { func(param) };
         }
     });
-    NEXT_HANDLE.fetch_add(4, std::sync::atomic::Ordering::Relaxed)
+    if let Err(error) = spawn_result {
+        tracing::error!(%error, thread_handle = h, "failed to spawn title thread");
+        thread_suspend_map().lock().unwrap_or_else(|e| e.into_inner()).remove(&h);
+        thread_done_map().lock().unwrap_or_else(|e| e.into_inner()).remove(&h);
+        if !tid_out.is_null() { unsafe { *tid_out = 0 }; }
+        return 0;
+    }
+    h
+}
+pub extern "win64" fn ResumeThread(h: isize) -> u32 {
+    if let Some((cnt, ev)) = thread_suspend_map().lock().unwrap_or_else(|e| e.into_inner()).get(&h).cloned() {
+        let prev = cnt.load(std::sync::atomic::Ordering::Acquire);
+        if prev > 0 && cnt.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+            *ev.state.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            ev.cv.notify_all();
+        }
+        prev
+    } else { 0 }
+}
+pub extern "win64" fn SuspendThread(h: isize) -> u32 {
+    if let Some((cnt, ev)) = thread_suspend_map().lock().unwrap_or_else(|e| e.into_inner()).get(&h).cloned() {
+        let prev = cnt.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if prev == 0 { *ev.state.lock().unwrap_or_else(|e| e.into_inner()) = false; }
+        prev
+    } else { 0 }
 }
 
 pub extern "win64" fn c_pow(x: f64, y: f64) -> f64 { x.powf(y) }
@@ -911,7 +1171,7 @@ pub extern "win64" fn GetVolumeInformationW(
 
 
 pub extern "win64" fn VirtualAlloc(base: *mut c_void, size: usize, kind: u32, protect: u32) -> *mut c_void {
-    super::xmem_linux::XMemVirtualAlloc(base, size, kind, 0, protect)
+    super::xmem_linux::XMemVirtualAlloc(base, size, kind, 0, protect as u64)
 }
 pub extern "win64" fn VirtualFree(address: *mut c_void, size: usize, kind: u32) -> i32 {
     super::xmem_linux::title_virtual_free(address, size, kind)
@@ -990,29 +1250,306 @@ pub extern "win64" fn LocalFree(_ptr: *mut c_void) -> *mut c_void { std::ptr::nu
 struct TpWork {
     cb: Option<unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void)>,
     ctx: usize,
+    callbacks: std::sync::Arc<TpCallbacks>,
+}
+
+#[derive(Default)]
+struct TpCallbackCounts {
+    pending: usize,
+    running: usize,
+    generation: u64,
+}
+
+struct TpCallbacks {
+    counts: Mutex<TpCallbackCounts>,
+    cv: std::sync::Condvar,
+}
+
+impl TpCallbacks {
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            counts: Mutex::new(TpCallbackCounts::default()),
+            cv: std::sync::Condvar::new(),
+        })
+    }
+
+    fn queue(self: &std::sync::Arc<Self>) -> TpCallbackTicket {
+        let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        counts.pending += 1;
+        TpCallbackTicket {
+            callbacks: self.clone(),
+            generation: counts.generation,
+            pending: true,
+            running: false,
+        }
+    }
+
+    fn cancel_pending(&self) {
+        let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        counts.generation = counts.generation.wrapping_add(1);
+        self.cv.notify_all();
+    }
+
+    fn wait(&self, cancel_pending: bool) {
+        let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        if cancel_pending {
+            counts.generation = counts.generation.wrapping_add(1);
+            self.cv.notify_all();
+        }
+        while counts.pending != 0 || counts.running != 0 {
+            counts = self.cv.wait(counts).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+struct TpCallbackTicket {
+    callbacks: std::sync::Arc<TpCallbacks>,
+    generation: u64,
+    pending: bool,
+    running: bool,
+}
+
+impl TpCallbackTicket {
+    fn start(&mut self) -> bool {
+        let mut counts = self.callbacks.counts.lock().unwrap_or_else(|e| e.into_inner());
+        if self.pending {
+            counts.pending -= 1;
+            self.pending = false;
+        }
+        if counts.generation != self.generation {
+            self.callbacks.cv.notify_all();
+            return false;
+        }
+        counts.running += 1;
+        self.running = true;
+        true
+    }
+
+}
+
+impl Drop for TpCallbackTicket {
+    fn drop(&mut self) {
+        let mut counts = self.callbacks.counts.lock().unwrap_or_else(|e| e.into_inner());
+        if self.pending {
+            counts.pending -= 1;
+        }
+        if self.running {
+            counts.running -= 1;
+        }
+        self.callbacks.cv.notify_all();
+    }
 }
 pub extern "win64" fn CreateThreadpoolWork(
     cb: Option<unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void)>,
     ctx: *mut c_void,
     _env: *mut c_void,
 ) -> *mut TpWork {
-    Box::into_raw(Box::new(TpWork { cb, ctx: ctx as usize }))
+    Box::into_raw(Box::new(TpWork {
+        cb,
+        ctx: ctx as usize,
+        callbacks: TpCallbacks::new(),
+    }))
 }
 pub extern "win64" fn SubmitThreadpoolWork(work: *mut TpWork) {
     if work.is_null() { return; }
     let w_addr = work as usize;
+    let w = unsafe { &*work };
+    let cb = w.cb;
+    let ctx = w.ctx;
+    let callbacks = w.callbacks.clone();
+    let ticket = callbacks.queue();
     let img_base = crate::runtime::main_image().unwrap_or(0);
-    let _ = std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn(move || {
+    let result = std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn(move || {
         victory_loader::linux::LoadedImage::init_thread_teb(img_base);
-        let w = unsafe { &*(w_addr as *const TpWork) };
-        if let Some(cb) = w.cb {
-            unsafe { cb(std::ptr::null_mut(), w.ctx as *mut c_void, w_addr as *mut c_void) };
+        let _thread_notifications = victory_loader::linux::ThreadAttachGuard::new();
+        let mut ticket = ticket;
+        if ticket.start() {
+            if let Some(cb) = cb {
+                unsafe { cb(std::ptr::null_mut(), ctx as *mut c_void, w_addr as *mut c_void) };
+            }
         }
     });
+    if let Err(error) = result {
+        tracing::error!(%error, work = w_addr, "failed to spawn threadpool work callback");
+    }
 }
+#[repr(C)]
+struct TpWait {
+    cb: Option<unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void, u32)>,
+    ctx: usize,
+    epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    callbacks: std::sync::Arc<TpCallbacks>,
+}
+pub extern "win64" fn CreateThreadpoolWait(
+    cb: Option<unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void, u32)>,
+    ctx: *mut c_void,
+    _env: *mut c_void,
+) -> *mut TpWait {
+    Box::into_raw(Box::new(TpWait {
+        cb,
+        ctx: ctx as usize,
+        epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        callbacks: TpCallbacks::new(),
+    }))
+}
+pub extern "win64" fn SetThreadpoolWait(wait: *mut TpWait, h: isize, _timeout: *const i64) {
+    if wait.is_null() { return; }
+    let w_addr = wait as usize;
+    let w = unsafe { &*wait };
+    let cb = w.cb;
+    let ctx = w.ctx;
+    let epoch = w.epoch.clone();
+    let my_gen = epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    let callbacks = w.callbacks.clone();
+    callbacks.cancel_pending();
+    if h == 0 || h == -1 { return; }
+    let img_base = crate::runtime::main_image().unwrap_or(0);
+    let result = std::thread::Builder::new().stack_size(8 * 1024 * 1024).spawn(move || {
+        victory_loader::linux::LoadedImage::init_thread_teb(img_base);
+        let _thread_notifications = victory_loader::linux::ThreadAttachGuard::new();
+        loop {
+            if epoch.load(std::sync::atomic::Ordering::Acquire) != my_gen { break; }
+            let result = WaitForSingleObject(h, 10);
+            if result == 0x102 { continue; }
+            if epoch.load(std::sync::atomic::Ordering::Acquire) != my_gen { break; }
+            let mut ticket = callbacks.queue();
+            if ticket.start() {
+                if let Some(cb) = cb {
+                    unsafe { cb(std::ptr::null_mut(), ctx as *mut c_void, w_addr as *mut c_void, result) };
+                }
+            }
+            break;
+        }
+    });
+    if let Err(error) = result {
+        tracing::error!(%error, wait = w_addr, "failed to spawn threadpool wait callback");
+    }
+}
+pub extern "win64" fn CloseThreadpoolWait(wait: *mut TpWait) {
+    if !wait.is_null() {
+        let wait_ref = unsafe { &*wait };
+        wait_ref.epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        wait_ref.callbacks.wait(true);
+        unsafe { drop(Box::from_raw(wait)) };
+    }
+}
+pub extern "win64" fn WaitForThreadpoolWaitCallbacks(wait: *mut TpWait, cancel: i32) {
+    if !wait.is_null() {
+        unsafe { &*wait }.callbacks.wait(cancel != 0);
+    }
+}
+pub extern "win64" fn RegisterWaitForSingleObject(
+    out: *mut isize,
+    h: isize,
+    cb: Option<unsafe extern "win64" fn(*mut c_void, u8)>,
+    ctx: *mut c_void,
+    ms: u32,
+    _flags: u32,
+) -> i32 {
+    let wh = NEXT_HANDLE.fetch_add(4, std::sync::atomic::Ordering::Relaxed);
+    if !out.is_null() { unsafe { *out = wh }; }
+    let ctx_u = ctx as usize;
+    let img_base = crate::runtime::main_image().unwrap_or(0);
+    let _ = std::thread::Builder::new().stack_size(8 * 1024 * 1024).spawn(move || {
+        victory_loader::linux::LoadedImage::init_thread_teb(img_base);
+        let _thread_notifications = victory_loader::linux::ThreadAttachGuard::new();
+        let res = WaitForSingleObject(h, ms);
+        if let Some(f) = cb {
+            unsafe { f(ctx_u as *mut c_void, u8::from(res != 0)) };
+        }
+    });
+    1
+}
+#[repr(C)]
+struct TpTimer {
+    cb: Option<unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void)>,
+    ctx: usize,
+    epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    callbacks: std::sync::Arc<TpCallbacks>,
+}
+pub extern "win64" fn CreateThreadpoolTimer(
+    cb: Option<unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void)>,
+    ctx: *mut c_void,
+    _env: *mut c_void,
+) -> *mut TpTimer {
+    Box::into_raw(Box::new(TpTimer {
+        cb,
+        ctx: ctx as usize,
+        epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        callbacks: TpCallbacks::new(),
+    }))
+}
+pub extern "win64" fn SetThreadpoolTimer(timer: *mut TpTimer, due: *const i64, period_ms: u32, _win_ms: u32) {
+    if timer.is_null() { return; }
+    let t = unsafe { &*timer };
+    let epoch = t.epoch.clone();
+    let callbacks = t.callbacks.clone();
+    let my_gen = epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    if due.is_null() { return; }
+    let raw_due = unsafe { *due };
+    let delay_ms = if raw_due < 0 { raw_due.unsigned_abs() / 10_000 } else { 0 };
+    let cb = t.cb;
+    let ctx = t.ctx;
+    let t_addr = timer as usize;
+    let img_base = crate::runtime::main_image().unwrap_or(0);
+    let result = std::thread::Builder::new().stack_size(8 * 1024 * 1024).spawn(move || {
+        victory_loader::linux::LoadedImage::init_thread_teb(img_base);
+        let _thread_notifications = victory_loader::linux::ThreadAttachGuard::new();
+        let pause = |duration: std::time::Duration| {
+            let deadline = std::time::Instant::now() + duration;
+            loop {
+                if epoch.load(std::sync::atomic::Ordering::Acquire) != my_gen {
+                    return false;
+                }
+                let now = std::time::Instant::now();
+                if now >= deadline { return true; }
+                std::thread::sleep((deadline - now).min(std::time::Duration::from_millis(10)));
+            }
+        };
+        if delay_ms > 0 && !pause(std::time::Duration::from_millis(delay_ms)) { return; }
+        loop {
+            if epoch.load(std::sync::atomic::Ordering::Acquire) != my_gen { break; }
+            let mut ticket = callbacks.queue();
+            if !ticket.start() { break; }
+            if let Some(cb) = cb {
+                unsafe { cb(std::ptr::null_mut(), ctx as *mut c_void, t_addr as *mut c_void) };
+            }
+            drop(ticket);
+            if period_ms == 0 || epoch.load(std::sync::atomic::Ordering::Acquire) != my_gen {
+                break;
+            }
+            if !pause(std::time::Duration::from_millis(period_ms as u64)) {
+                break;
+            }
+        }
+    });
+    if let Err(error) = result {
+        tracing::error!(%error, timer = t_addr, "failed to spawn threadpool timer callback");
+    }
+}
+pub extern "win64" fn CloseThreadpoolTimer(timer: *mut TpTimer) {
+    if !timer.is_null() {
+        let timer_ref = unsafe { &*timer };
+        timer_ref.epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        timer_ref.callbacks.wait(true);
+        unsafe { drop(Box::from_raw(timer)) };
+    }
+}
+pub extern "win64" fn WaitForThreadpoolTimerCallbacks(timer: *mut TpTimer, cancel: i32) {
+    if !timer.is_null() {
+        unsafe { &*timer }.callbacks.wait(cancel != 0);
+    }
+}
+pub extern "win64" fn CallbackMayRunLong(_inst: *mut c_void) -> i32 { 1 }
 pub extern "win64" fn CloseThreadpoolWork(work: *mut TpWork) {
     if !work.is_null() {
+        unsafe { &*work }.callbacks.wait(true);
         unsafe { drop(Box::from_raw(work)) };
+    }
+}
+pub extern "win64" fn WaitForThreadpoolWorkCallbacks(work: *mut TpWork, cancel: i32) {
+    if !work.is_null() {
+        unsafe { &*work }.callbacks.wait(cancel != 0);
     }
 }
 pub extern "win64" fn GetCPInfo(_cp: u32, out: *mut u8) -> i32 {
@@ -1024,7 +1561,6 @@ pub extern "win64" fn GetCPInfo(_cp: u32, out: *mut u8) -> i32 {
     }
     1
 }
-
 
 fn fill_win32_attr_data(meta: &std::fs::Metadata, out: *mut u8, len: usize) {
     if out.is_null() || len < 36 { return; }
@@ -1150,11 +1686,11 @@ pub extern "win64" fn CreateWindowExW(
     _parent: usize, _menu: usize, _inst: usize, _param: *const c_void,
 ) -> usize { 0x10010 }
 pub extern "win64" fn ShowWindow(_hwnd: usize, _cmd: i32) -> i32 { 1 }
-pub extern "win64" fn GetClientRect(_hwnd: usize, rect: *mut [i32; 4]) -> i32 {
+pub extern "win64" fn GetClientRect(_hwnd: isize, rect: *mut [i32; 4]) -> i32 {
     if !rect.is_null() { unsafe { *rect = [0, 0, 1920, 1080]; } }
     1
 }
-pub extern "win64" fn GetWindowRect(_hwnd: usize, rect: *mut [i32; 4]) -> i32 {
+pub extern "win64" fn GetWindowRect(_hwnd: isize, rect: *mut [i32; 4]) -> i32 {
     if !rect.is_null() { unsafe { *rect = [0, 0, 1920, 1080]; } }
     1
 }
@@ -1227,6 +1763,20 @@ dlls: &[
 "api-ms-win-core-processthreads-l1-1-0.dll",
 ],
 exports: vec![
+HleExport { name: "WaitOnAddress", address: WaitOnAddress as *const () as usize },
+HleExport { name: "WakeByAddressSingle", address: WakeByAddressSingle as *const () as usize },
+HleExport { name: "WakeByAddressAll", address: WakeByAddressAll as *const () as usize },
+
+HleExport { name: "GetSystemMetrics", address: GetSystemMetrics as *const () as usize },
+HleExport { name: "GetClientRect", address: GetClientRect as *const () as usize },
+HleExport { name: "GetWindowRect", address: GetWindowRect as *const () as usize },
+HleExport { name: "GetDesktopWindow", address: GetDesktopWindow as *const () as usize },
+HleExport { name: "GetForegroundWindow", address: GetDesktopWindow as *const () as usize },
+HleExport { name: "GetActiveWindow", address: GetDesktopWindow as *const () as usize },
+HleExport { name: "MonitorFromWindow", address: MonitorFromWindow as *const () as usize },
+HleExport { name: "GetMonitorInfoW", address: GetMonitorInfoW as *const () as usize },
+HleExport { name: "GetMonitorInfoA", address: GetMonitorInfoA as *const () as usize },
+
 HleExport { name: "RegisterClassExA", address: RegisterClassExA as *const () as usize },
 HleExport { name: "RegisterClassExW", address: RegisterClassExW as *const () as usize },
 HleExport { name: "CreateWindowExA", address: CreateWindowExA as *const () as usize },
@@ -1257,6 +1807,19 @@ HleExport { name: "LocalFree", address: LocalFree as *const () as usize },
 HleExport { name: "CreateThreadpoolWork", address: CreateThreadpoolWork as *const () as usize },
 HleExport { name: "SubmitThreadpoolWork", address: SubmitThreadpoolWork as *const () as usize },
 HleExport { name: "CloseThreadpoolWork", address: CloseThreadpoolWork as *const () as usize },
+HleExport { name: "CreateThreadpoolTimer", address: CreateThreadpoolTimer as *const () as usize },
+HleExport { name: "SetThreadpoolTimer", address: SetThreadpoolTimer as *const () as usize },
+HleExport { name: "CloseThreadpoolTimer", address: CloseThreadpoolTimer as *const () as usize },
+HleExport { name: "WaitForThreadpoolTimerCallbacks", address: WaitForThreadpoolTimerCallbacks as *const () as usize },
+HleExport { name: "CallbackMayRunLong", address: CallbackMayRunLong as *const () as usize },
+HleExport { name: "WaitForThreadpoolWorkCallbacks", address: WaitForThreadpoolWorkCallbacks as *const () as usize },
+
+HleExport { name: "CreateThreadpoolWait", address: CreateThreadpoolWait as *const () as usize },
+HleExport { name: "SetThreadpoolWait", address: SetThreadpoolWait as *const () as usize },
+HleExport { name: "CloseThreadpoolWait", address: CloseThreadpoolWait as *const () as usize },
+HleExport { name: "WaitForThreadpoolWaitCallbacks", address: WaitForThreadpoolWaitCallbacks as *const () as usize },
+HleExport { name: "RegisterWaitForSingleObject", address: RegisterWaitForSingleObject as *const () as usize },
+
 HleExport { name: "CreateFile2", address: CreateFile2 as *const () as usize },
 HleExport { name: "GetFileTime", address: GetFileTime as *const () as usize },
 HleExport { name: "FileTimeToLocalFileTime", address: FileTimeToLocalFileTime as *const () as usize },
@@ -1283,7 +1846,6 @@ HleExport { name: "strtok_s", address: c_strtok_s as *const () as usize },
 HleExport { name: "GetUserDefaultGeoName", address: GetUserDefaultGeoName as *const () as usize },
 HleExport { name: "GetThreadGroupAffinity", address: GetThreadGroupAffinity as *const () as usize },
 HleExport { name: "SetThreadGroupAffinity", address: SetThreadGroupAffinity as *const () as usize },
-HleExport { name: "ResumeThread", address: sync_true as *const () as usize },
 HleExport { name: "OpenThread", address: new_sync_handle as *const () as usize },
 HleExport { name: "SetProcessPriorityBoost", address: sync_true as *const () as usize },
 HleExport { name: "GetSystemTimePreciseAsFileTime", address: super::ucrt_linux::GetSystemTimeAsFileTime as *const () as usize },
@@ -1320,17 +1882,15 @@ HleExport { name: "GetLogicalProcessorInformation", address: GetLogicalProcessor
 HleExport { name: "GetSystemInfo", address: GetSystemInfo as *const () as usize },
 HleExport { name: "GetNativeSystemInfo", address: GetSystemInfo as *const () as usize },
 HleExport { name: "GlobalMemoryStatusEx", address: GlobalMemoryStatusEx as *const () as usize },
-HleExport { name: "CreateSemaphoreW", address: new_sync_handle as *const () as usize },
-HleExport { name: "CreateSemaphoreExW", address: new_sync_handle as *const () as usize },
+HleExport { name: "CreateSemaphoreW", address: CreateSemaphoreW as *const () as usize },
+HleExport { name: "CreateSemaphoreA", address: CreateSemaphoreA as *const () as usize },
+HleExport { name: "CreateSemaphoreExW", address: CreateSemaphoreExW as *const () as usize },
 HleExport { name: "OpenSemaphoreW", address: new_sync_handle as *const () as usize },
-HleExport { name: "ReleaseSemaphore", address: sync_true as *const () as usize },
+HleExport { name: "ReleaseSemaphore", address: ReleaseSemaphore as *const () as usize },
 HleExport { name: "CreateMutexW", address: new_sync_handle as *const () as usize },
 HleExport { name: "CreateMutexExW", address: new_sync_handle as *const () as usize },
 HleExport { name: "OpenMutexW", address: new_sync_handle as *const () as usize },
 HleExport { name: "ReleaseMutex", address: sync_true as *const () as usize },
-HleExport { name: "CreateEventA", address: new_sync_handle as *const () as usize },
-HleExport { name: "CreateEventExW", address: new_sync_handle as *const () as usize },
-HleExport { name: "CreateEventExA", address: new_sync_handle as *const () as usize },
 HleExport { name: "OpenEventW", address: new_sync_handle as *const () as usize },
 HleExport { name: "OpenEventA", address: new_sync_handle as *const () as usize },
 HleExport { name: "RegOpenKeyW", address: reg_not_found as *const () as usize },
@@ -1400,6 +1960,7 @@ HleExport { name: "RtlUnwindEx", address: RtlUnwindEx as *const () as usize },
 HleExport { name: "CreateFileW", address: CreateFileW as *const () as usize },
 HleExport { name: "CreateFileA", address: CreateFileA as *const () as usize },
 HleExport { name: "ReadFile", address: ReadFile as *const () as usize },
+HleExport { name: "GetOverlappedResult", address: GetOverlappedResult as *const () as usize },
 HleExport { name: "WriteFile", address: WriteFile as *const () as usize },
 HleExport { name: "SetFilePointerEx", address: SetFilePointerEx as *const () as usize },
 HleExport { name: "GetFileSizeEx", address: GetFileSizeEx as *const () as usize },
@@ -1407,6 +1968,8 @@ HleExport { name: "CloseHandle", address: CloseHandle as *const () as usize },
 HleExport { name: "GetFileAttributesW", address: GetFileAttributesW as *const () as usize },
 HleExport { name: "CreateDirectoryW", address: CreateDirectoryW as *const () as usize },
 HleExport { name: "Sleep", address: Sleep as *const () as usize },
+HleExport { name: "RaiseException", address: RaiseException as *const () as usize },
+HleExport { name: "RtlRaiseException", address: RaiseException as *const () as usize },
 HleExport { name: "InitializeConditionVariable", address: InitializeConditionVariable as *const () as usize },
 HleExport { name: "WakeAllConditionVariable", address: WakeAllConditionVariable as *const () as usize },
 HleExport { name: "SleepConditionVariableCS", address: SleepConditionVariableCS as *const () as usize },
@@ -1425,6 +1988,8 @@ HleExport { name: "TlsGetValue", address: TlsGetValue as *const () as usize },
 HleExport { name: "TlsSetValue", address: TlsSetValue as *const () as usize },
 HleExport { name: "TlsFree", address: TlsFree as *const () as usize },
 HleExport { name: "CreateThread", address: CreateThread as *const () as usize },
+HleExport { name: "ResumeThread", address: ResumeThread as *const () as usize },
+HleExport { name: "SuspendThread", address: SuspendThread as *const () as usize },
 HleExport { name: "pow", address: c_pow as *const () as usize },
 HleExport { name: "fseek", address: c_fseek as *const () as usize },
 HleExport { name: "__current_exception", address: current_exception as *const () as usize },
@@ -1484,3 +2049,74 @@ pub extern "win64" fn GetFileTime(_h: isize, c: *mut FileTime, a: *mut FileTime,
 pub extern "win64" fn FileTimeToLocalFileTime(src: *const FileTime, dst: *mut FileTime) -> i32 { if !src.is_null() && !dst.is_null() { unsafe { *dst = FileTime { lo: (*src).lo, hi: (*src).hi }; } } 1 }
 #[repr(C)] pub struct CreateFile2Ext { pub sz: u32, pub attr: u32, pub flags: u32, pub qos: u32, pub sec: *mut c_void, pub tmpl: isize }
 pub extern "win64" fn CreateFile2(name: *const u16, access: u32, share: u32, disp: u32, ext: *const CreateFile2Ext) -> isize { let (fl, tmpl) = unsafe { ext.as_ref() }.map(|e| (e.attr | e.flags, e.tmpl)).unwrap_or((0, 0)); CreateFileW(name, access, share, std::ptr::null_mut(), disp, fl, tmpl) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ThreadGate {
+        started: Sender<()>,
+        release: Receiver<()>,
+    }
+
+    static WORK_CALLBACK_FINISHED: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "win64" fn gated_thread(param: usize) -> u32 {
+        let gate = unsafe { Box::from_raw(param as *mut ThreadGate) };
+        gate.started.send(()).unwrap();
+        gate.release.recv().unwrap();
+        0
+    }
+
+    unsafe extern "win64" fn slow_work_callback(
+        _instance: *mut c_void,
+        _context: *mut c_void,
+        _work: *mut c_void,
+    ) {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        WORK_CALLBACK_FINISHED.store(true, Ordering::Release);
+    }
+
+    #[test]
+    fn wait_for_threadpool_work_callbacks_waits_for_completion() {
+        WORK_CALLBACK_FINISHED.store(false, Ordering::Release);
+        let work = CreateThreadpoolWork(Some(slow_work_callback), std::ptr::null_mut(), std::ptr::null_mut());
+        SubmitThreadpoolWork(work);
+        WaitForThreadpoolWorkCallbacks(work, 0);
+        assert!(WORK_CALLBACK_FINISHED.load(Ordering::Acquire));
+        CloseThreadpoolWork(work);
+    }
+
+    #[test]
+    fn thread_handles_wait_for_thread_completion() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let param = Box::into_raw(Box::new(ThreadGate {
+            started: started_tx,
+            release: release_rx,
+        })) as usize;
+        let handle = CreateThread(std::ptr::null_mut(), 0, gated_thread as usize, param, 0, std::ptr::null_mut());
+        assert_ne!(handle, 0);
+
+        assert!(started_rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok());
+        assert_eq!(WaitForSingleObject(handle, 0), 0x102);
+        let handles = [handle];
+        assert_eq!(WaitForMultipleObjects(1, handles.as_ptr(), 0, 0), 0x102);
+
+        release_tx.send(()).unwrap();
+        assert_eq!(WaitForSingleObject(handle, u32::MAX), 0);
+        assert_eq!(WaitForMultipleObjects(1, handles.as_ptr(), 1, u32::MAX), 0);
+    }
+
+    #[test]
+    fn unknown_wait_handles_fail_instead_of_signaling() {
+        let handle = isize::MIN + 0x1234;
+        assert_eq!(WaitForSingleObject(handle, u32::MAX), u32::MAX);
+        assert_eq!(super::super::ucrt_linux::GetLastError(), 6);
+
+        let handles = [handle];
+        assert_eq!(WaitForMultipleObjects(1, handles.as_ptr(), 0, u32::MAX), u32::MAX);
+    }
+}

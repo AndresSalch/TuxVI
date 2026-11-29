@@ -261,6 +261,28 @@ pub unsafe fn matches(base: usize, size: usize, site: &Site) -> Patched {
 ///
 /// # Safety
 /// The image stays mapped and no thread runs its code yet.
+#[cfg(not(windows))]
+pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patched {
+    if code.len() > site.bytes.len() {
+        return Patched::Failed("replacement longer than the bytes compared");
+    }
+    let found = unsafe { matches(base, size, site) };
+    if found != Patched::Done {
+        return found;
+    }
+    let at = base + site.at;
+    let page_start = at & !4095;
+    let page_end = (at + code.len() + 4095) & !4095;
+    unsafe {
+        if libc::mprotect(page_start as *mut libc::c_void, page_end - page_start, libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC) != 0 {
+            return Patched::Failed("Linux mprotect failed");
+        }
+        std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len());
+        libc::mprotect(page_start as *mut libc::c_void, page_end - page_start, libc::PROT_READ | libc::PROT_EXEC);
+    }
+    Patched::Done
+}
+
 #[cfg(windows)]
 pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patched {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
@@ -295,10 +317,16 @@ pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patch
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its
 /// code yet.
-#[cfg(windows)]
 pub unsafe fn apply_asked(base: usize, size: usize) {
+    if size < 0xa000000 { return; }
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
     if let Some((w, h)) = asked_output() {
+        unsafe {
+            *((base + 0x99fecf8) as *mut u32) = w;
+            *((base + 0x99fecfc) as *mut u32) = h;
+            *((base + 0xa9438cc) as *mut u32) = w;
+            *((base + 0xa9438d0) as *mut u32) = h;
+        }
         asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
         if (w, h) != (3840, 2160) {
             asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));

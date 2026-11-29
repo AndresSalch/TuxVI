@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::AtomicU64;
 
 use anyhow::{Context, Result, bail};
@@ -23,6 +23,64 @@ pub struct LoadedImage {
 
 unsafe impl Send for LoadedImage {}
 unsafe impl Sync for LoadedImage {}
+
+const DLL_THREAD_ATTACH: u32 = 2;
+const DLL_THREAD_DETACH: u32 = 3;
+
+#[derive(Clone)]
+struct ThreadImage {
+    image: LoadedImage,
+    attached: bool,
+    quiet: bool,
+}
+
+static THREAD_IMAGES: Mutex<Vec<ThreadImage>> = Mutex::new(Vec::new());
+static THREAD_NOTIFICATION_LOCK: Mutex<()> = Mutex::new(());
+
+pub struct ThreadAttachGuard {
+    images: Vec<(LoadedImage, bool)>,
+}
+
+impl ThreadAttachGuard {
+    pub fn new() -> Self {
+        let _serial = THREAD_NOTIFICATION_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let images: Vec<_> = THREAD_IMAGES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|entry| entry.attached)
+            .map(|entry| (entry.image.clone(), entry.quiet))
+            .collect();
+        for (image, quiet) in &images {
+            unsafe { image.notify(DLL_THREAD_ATTACH, !quiet, std::ptr::null_mut()) };
+        }
+        Self { images }
+    }
+}
+
+impl Drop for ThreadAttachGuard {
+    fn drop(&mut self) {
+        let _serial = THREAD_NOTIFICATION_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (image, quiet) in self.images.iter().rev() {
+            unsafe { image.notify(DLL_THREAD_DETACH, !quiet, std::ptr::null_mut()) };
+        }
+    }
+}
+
+pub fn disable_thread_calls(base: usize) -> Option<bool> {
+    let mut images = THREAD_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = images.iter_mut().find(|entry| entry.image.base == base)?;
+    if entry.image.info.tls.is_some() {
+        Some(false)
+    } else {
+        entry.quiet = true;
+        Some(true)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissingImport {
@@ -122,6 +180,7 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         unsafe { libc::mprotect(page_start as *mut c_void, page_end - page_start, prot) };
     }
 
+    unsafe { crate::resolution::apply_asked(base, size) };
     Ok(LoadedImage { base, size, path, info: prepared.info.clone() })
 }
 
@@ -181,32 +240,24 @@ impl ImportResolver for WithTitleDlls<'_> {
     }
 }
 
-extern "win64" fn sysmem_fallback_alloc(_this: usize, size: usize, align: usize, _heap: usize) -> *mut c_void {
-    let mut out = std::ptr::null_mut();
-    let a = align.max(16).next_power_of_two();
-    let sz = size.max(16);
-    if unsafe { libc::posix_memalign(&mut out, a, sz) } == 0 && !out.is_null() {
-        unsafe { std::ptr::write_bytes(out, 0, sz) };
-        out
-    } else {
-        std::ptr::null_mut()
-    }
-}
-extern "win64" fn sysmem_fallback_free(_this: usize, _ptr: *mut c_void) {}
-
 impl LoadedImage {
     pub fn init_thread_teb(image_base: usize) {
         if image_base == 0x140000000 {
             unsafe {
-                let vtbl_page = (image_base + 0x62fc000) as *mut c_void;
-                libc::mprotect(vtbl_page, 0x1000, libc::PROT_READ | libc::PROT_WRITE);
-                let vtbl = (image_base + 0x62fc060) as *mut usize;
-                *vtbl.add(0) = sysmem_fallback_alloc as *const () as usize;
-                *vtbl.add(1) = sysmem_fallback_alloc as *const () as usize;
-                *vtbl.add(2) = sysmem_fallback_alloc as *const () as usize;
-                *vtbl.add(3) = sysmem_fallback_alloc as *const () as usize;
-                *vtbl.add(4) = sysmem_fallback_free as *const () as usize;
                 let pool0 = *((image_base + 0xaad45b8) as *const usize);
+                let global_alloc = *((image_base + 0xaad45f8) as *const usize);
+                let allocator = (image_base + 0x71c1560) as *const usize;
+                eprintln!(
+                    "ALLOC_TEB_INIT tid={:#x} pool0={pool0:#x} global={global_alloc:#x} static=[vt:{:#x},+18:{:#x},+20:{:#x},+28:{:#x},+30:{:#x},+a0:{:#x},+1280:{:#x}]",
+                    libc::pthread_self() as usize,
+                    *allocator,
+                    *allocator.add(3),
+                    *allocator.add(4),
+                    *allocator.add(5),
+                    *allocator.add(6),
+                    *allocator.add(0x14),
+                    *allocator.add(0x250),
+                );
                 if pool0 > 0x100000 && pool0 != image_base + 0x71c1560 {
                     let g_alloc8 = (image_base + 0xaad45f8) as *mut usize;
                     if *g_alloc8 == image_base + 0x71c1560 {
@@ -265,6 +316,8 @@ impl LoadedImage {
             }
             libc::pthread_attr_destroy(&mut attr);
             *(teb.add(0x30) as *mut usize) = teb as usize;
+            // RAGE's recursive locks lazily assign a unique ID when this slot is -1.
+            *(teb.add(0x1454) as *mut u32) = u32::MAX;
             let tls_array = teb.add(0x1000);
             *(teb.add(0x58) as *mut usize) = tls_array as usize;
             if image_base > 0x100000 {
@@ -292,7 +345,6 @@ impl LoadedImage {
                         *(tls_array as *mut usize) = tls_block as usize;
                         if total_len >= 0x13b0 && image_base == 0x140000000 {
                             *(tls_block.add(4) as *mut u32) = 0x8000_0000;
-                *(tls_block.add(0x13a8) as *mut usize) = image_base + 0x71c1560;
                         }
                     }
                 }
@@ -402,10 +454,44 @@ impl LoadedImage {
         let stack = (self.info.stack_reserve as usize).max(32 << 20);
         std::thread::Builder::new().name("title-main".into()).stack_size(stack).spawn(move || {
             Self::init_thread_teb(self.base);
+            let _serial = THREAD_NOTIFICATION_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            {
+                let mut images = THREAD_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+                images.clear();
+                images.extend(dlls.iter().map(|(_, image)| ThreadImage {
+                    image: image.clone(),
+                    attached: false,
+                    quiet: false,
+                }));
+                images.push(ThreadImage {
+                    image: self.as_ref().clone(),
+                    attached: false,
+                    quiet: false,
+                });
+            }
             for (name, dll) in &dlls {
                 unsafe { dll.attach() }.with_context(|| format!("attaching {name}"))?;
+                if let Some(image) = THREAD_IMAGES
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter_mut()
+                    .find(|entry| entry.image.base == dll.base)
+                {
+                    image.attached = true;
+                }
             }
             unsafe { self.run_tls_callbacks(DLL_PROCESS_ATTACH) };
+            if let Some(image) = THREAD_IMAGES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter_mut()
+                .find(|entry| entry.image.base == self.base)
+            {
+                image.attached = true;
+            }
+            drop(_serial);
             type Entry = unsafe extern "win64" fn(*mut c_void) -> u32;
             let entry: Entry = unsafe { std::mem::transmute(self.base + self.info.entry_rva as usize) };
             Ok(unsafe { entry(std::ptr::null_mut()) })
@@ -413,6 +499,10 @@ impl LoadedImage {
     }
 
     pub unsafe fn unload(self) {
+        THREAD_IMAGES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|entry| entry.image.base != self.base);
         unsafe { libc::munmap(self.base as *mut c_void, self.size) };
     }
 }
