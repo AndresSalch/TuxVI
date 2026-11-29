@@ -69,6 +69,17 @@ pub(crate) struct Shader {
     pub(crate) probe: Option<crate::lightprobe::Role>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    #[cfg(not(windows))]
+    spirv: OnceLock<Option<victory_shader::emit::spirv::SpirvShader>>,
+}
+#[cfg(not(windows))]
+impl Shader {
+    pub(crate) fn spirv(&self) -> Option<&victory_shader::emit::spirv::SpirvShader> {
+        self.spirv.get_or_init(|| match victory_shader::emit::spirv::translate_spirv(&self.container) {
+            Ok(spv) => Some(spv),
+            Err(e) => { tracing::debug!(stage = self.stage, hash = %self.hash, error = %e, "SPIR-V translation skipped"); None }
+        }).as_ref()
+    }
 }
 
 impl std::fmt::Debug for Shader {
@@ -123,6 +134,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 probe: crate::lightprobe::on().then(|| crate::lightprobe::role(bytes)).flatten(),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
+            #[cfg(not(windows))]
+            spirv: OnceLock::new(),
             })
         })
         .clone()
@@ -453,6 +466,40 @@ pub(crate) fn bound(this: This) {
     let frame = crate::frame::current();
     for shader in &p.shaders {
         tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
+    }
+    #[cfg(not(windows))]
+    if let Ok(vk) = crate::vulkan::context() {
+        let vs = p.shaders.iter().find(|s| s.stage == "vertex").and_then(|s| s.spirv());
+        let ps = p.shaders.iter().find(|s| s.stage == "pixel").and_then(|s| s.spirv());
+        let cs = p.shaders.iter().find(|s| s.stage == "compute").and_then(|s| s.spirv());
+        if let (Some(vs), Some(ps)) = (vs, ps)
+            && let Ok(gp) = vk.create_graphics_pipeline(&vs.words, &ps.words, ash::vk::Format::R8G8B8A8_UNORM, 0)
+        {
+            tracing::info!(pipeline = ?this, "compiled Xbox VS+PS to Vulkan graphics pipeline");
+            vk.destroy_graphics_pipeline(gp);
+        } else if let Some(cs) = cs
+            && let Ok(cp) = vk.create_compute_pipeline(&cs.words, cs.storage_buffers)
+        {
+            tracing::info!(pipeline = ?this, "compiled Xbox CS to Vulkan compute pipeline");
+            vk.destroy_compute_pipeline(cp);
+        }
+    }
+    #[cfg(not(windows))]
+    if let Ok(vk) = crate::vulkan::context() {
+        let vs = p.shaders.iter().find(|s| s.stage == "vertex").and_then(|s| s.spirv());
+        let ps = p.shaders.iter().find(|s| s.stage == "pixel").and_then(|s| s.spirv());
+        let cs = p.shaders.iter().find(|s| s.stage == "compute").and_then(|s| s.spirv());
+        if let (Some(vs), Some(ps)) = (vs, ps)
+            && let Ok(gp) = vk.create_graphics_pipeline(&vs.words, &ps.words, ash::vk::Format::R8G8B8A8_UNORM, 0)
+        {
+            tracing::info!(pipeline = ?this, "compiled Xbox VS+PS to Vulkan graphics pipeline");
+            vk.destroy_graphics_pipeline(gp);
+        } else if let Some(cs) = cs
+            && let Ok(cp) = vk.create_compute_pipeline(&cs.words, cs.storage_buffers)
+        {
+            tracing::info!(pipeline = ?this, "compiled Xbox CS to Vulkan compute pipeline");
+            vk.destroy_compute_pipeline(cp);
+        }
     }
 }
 

@@ -1169,6 +1169,10 @@ pub extern "win64" fn DispatchMessageW(_msg: *const c_void) -> isize { 0 }
 pub extern "win64" fn DefWindowProcA(_hwnd: usize, _msg: u32, _w: usize, _l: isize) -> isize { 0 }
 pub extern "win64" fn DefWindowProcW(_hwnd: usize, _msg: u32, _w: usize, _l: isize) -> isize { 0 }
 
+unsafe extern "win64" fn co_create_instance(rclsid: *const u32, _outer: *mut c_void, _ctx: u32, _riid: *const u32, out: *mut *mut c_void) -> i32 {
+    if !rclsid.is_null() && unsafe { *rclsid } == 0xBCDE_0395 { return super::wasapi_linux::create_mmdevice_enumerator(out); }
+    0x8000_4002_u32 as i32
+}
 pub(crate) fn module() -> HleModule {
 HleModule {
 name: "win32_linux",
@@ -1363,7 +1367,7 @@ HleExport { name: "RoTransformError", address: ro_ok as *const () as usize },
 HleExport { name: "SetRestrictedErrorInfo", address: ro_ok as *const () as usize },
 HleExport { name: "CoInitializeEx", address: ro_ok as *const () as usize },
 HleExport { name: "CoUninitialize", address: ro_void as *const () as usize },
-HleExport { name: "CoCreateInstance", address: ro_nointerface as *const () as usize },
+HleExport { name: "CoCreateInstance", address: co_create_instance as *const () as usize },
 HleExport { name: "CoCreateFreeThreadedMarshaler", address: ro_nointerface as *const () as usize },
 HleExport { name: "CoTaskMemAlloc", address: co_task_mem_alloc as *const () as usize },
 HleExport { name: "CoTaskMemRealloc", address: co_task_mem_realloc as *const () as usize },

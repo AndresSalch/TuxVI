@@ -118,6 +118,8 @@ struct List {
     /// [`allocate_upload`], kept until the list is reset; the host list the
     /// calls record into (decision 0007), and the draw state the title set.
     uploads: std::sync::Mutex<Vec<Upload>>,
+    #[cfg(not(windows))]
+    vk_state: std::sync::Mutex<state::VkListState>,
     #[cfg(windows)]
     host: Option<crate::host::HostList>,
     #[cfg(windows)]
@@ -606,6 +608,8 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         pipeline_shadow: [0; 8],
         newer: [0; 256],
         uploads: Default::default(),
+        #[cfg(not(windows))]
+        vk_state: std::sync::Mutex::new(state::VkListState { pipeline, ..Default::default() }),
         #[cfg(windows)]
         host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
             Ok(list) => Some(list),
@@ -693,7 +697,7 @@ extern "win64" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT 
     });
     crate::pipeline::bound(pipeline);
     #[cfg(not(windows))]
-    let _ = this;
+    state::with_vk(this, |s| s.pipeline = pipeline);
     S_OK
 }
 
@@ -880,7 +884,30 @@ extern "win64" fn copy_buffer_region(
         buffer_copy(this, list, to, from, len as usize);
     }
     #[cfg(not(windows))]
-    let _ = (this, dst, dst_offset, src, src_offset, len);
+    {
+        let _ = this;
+        if len == 0 { return; }
+        if let (Some((d_ptr, d_sz)), Some((s_ptr, s_sz))) = (crate::resource::buffer_bytes(dst), crate::resource::buffer_bytes(src))
+            && dst_offset.saturating_add(len) <= d_sz
+            && src_offset.saturating_add(len) <= s_sz
+        {
+            let to = unsafe { d_ptr.add(dst_offset as usize) };
+            let from = unsafe { s_ptr.add(src_offset as usize) };
+            if len >= 4096 && (len as usize).is_multiple_of(4096) && (to as usize).is_multiple_of(4096) && (from as usize).is_multiple_of(4096)
+                && let Ok(vk) = crate::vulkan::context()
+                && let (Ok(sb), Ok(db)) = (
+                    vk.import_host_buffer(from.cast(), len, ash::vk::BufferUsageFlags::TRANSFER_SRC),
+                    vk.import_host_buffer(to.cast(), len, ash::vk::BufferUsageFlags::TRANSFER_DST),
+                )
+            {
+                let _ = vk.copy_buffer_sync(sb.buffer, db.buffer, len);
+                vk.destroy_host_buffer(sb);
+                vk.destroy_host_buffer(db);
+                return;
+            }
+            unsafe { std::ptr::copy_nonoverlapping(from, to, len as usize) };
+        }
+    }
 }
 
 /// Whether one of two resources is a target in a stand-in format and the
@@ -1339,6 +1366,7 @@ extern "win64" fn resolve(
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Rect {
     left: i32,
     top: i32,
@@ -1389,7 +1417,36 @@ extern "win64" fn clear_rtv(
         }
     }
     #[cfg(not(windows))]
-    let _ = (this, handle, color, count, rects);
+    {
+        let _ = this;
+        let (Some(record), Some(rgba)) = (crate::descriptor::rtv_record(handle), unsafe { color.as_ref() }) else { return; };
+        let Some((ptr, desc)) = crate::resource::texture_memory(record.resource) else { return; };
+        let px = [
+            (rgba[0].clamp(0.0, 1.0) * 255.0) as u8,
+            (rgba[1].clamp(0.0, 1.0) * 255.0) as u8,
+            (rgba[2].clamp(0.0, 1.0) * 255.0) as u8,
+            (rgba[3].clamp(0.0, 1.0) * 255.0) as u8,
+        ];
+        let (w, h) = (desc.width as usize, desc.height as usize);
+        if w == 0 || h == 0 { return; }
+        let dst = ptr.cast_mut().cast::<[u8; 4]>();
+        if count == 0 || rects.is_null() {
+            let total = w.saturating_mul(h);
+            unsafe { std::slice::from_raw_parts_mut(dst, total).fill(px) };
+        } else {
+            let rs = unsafe { std::slice::from_raw_parts(rects, count as usize) };
+            for r in rs {
+                let x0 = (r.left.max(0) as usize).min(w);
+                let x1 = (r.right.max(0) as usize).min(w);
+                let y0 = (r.top.max(0) as usize).min(h);
+                let y1 = (r.bottom.max(0) as usize).min(h);
+                for y in y0..y1 {
+                    let row = unsafe { std::slice::from_raw_parts_mut(dst.add(y * w + x0), x1.saturating_sub(x0)) };
+                    row.fill(px);
+                }
+            }
+        }
+    }
 }
 
 /// `ClearDepthStencilView(handle, flags, depth, stencil, count, rects)`;
@@ -1649,7 +1706,8 @@ extern "win64" fn ignored_state(_: This) {}
 #[cfg(windows)]
 mod state {
     use super::{This, with_state};
-    use crate::draw::{IndexView, VertexView};
+    #[repr(C)] #[derive(Clone, Copy, Default)] pub(crate) struct VertexView { pub location: u64, pub size: u32, pub stride: u32 }
+    #[repr(C)] #[derive(Clone, Copy, Default)] pub(crate) struct IndexView { pub location: u64, pub size: u32, pub format: u32 }
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
@@ -1835,32 +1893,85 @@ mod state {
     }
 }
 
-/// Without a host GPU every draw state call is ignored.
 #[cfg(not(windows))]
 mod state {
-    pub(super) use super::dispatch;
-    pub(super) use super::draw;
-    pub(super) use super::draw as draw_indexed;
-    pub(super) use super::draw as dispatch_mesh;
-    pub(super) use super::draw as dispatch_mesh_x;
+    use super::{List, Rect, This};
+    #[repr(C)] #[derive(Clone, Copy, Default)] pub(crate) struct VertexView { pub location: u64, pub size: u32, pub stride: u32 } #[repr(C)] #[derive(Clone, Copy, Default)] pub(crate) struct IndexView { pub location: u64, pub size: u32, pub format: u32 }
+    #[derive(Clone, Copy, Default)]
+    pub(crate) struct VkViewport { pub x: f32, pub y: f32, pub width: f32, pub height: f32, pub min_depth: f32, pub max_depth: f32 }
+    pub(crate) struct VkListState {
+        pub pipeline: This,
+        pub topology: u32,
+        pub viewports: Vec<VkViewport>,
+        pub scissors: Vec<Rect>,
+        pub render_targets: [u64; 8],
+        pub depth_target: u64,
+        pub vertex_buffers: [Option<VertexView>; 16],
+        pub index_buffer: Option<IndexView>,
+        pub graphics_views: [u64; 32],
+        pub compute_views: [u64; 32],
+        pub graphics_constants: [u32; 64],
+        pub compute_constants: [u32; 64],
+    }
+    impl Default for VkListState { fn default() -> Self { Self { pipeline: std::ptr::null(), topology: 0, viewports: Vec::new(), scissors: Vec::new(), render_targets: [0; 8], depth_target: 0, vertex_buffers: [None; 16], index_buffer: None, graphics_views: [0; 32], compute_views: [0; 32], graphics_constants: [0; 64], compute_constants: [0; 64] } } }
+    pub(super) fn with_vk(this: This, f: impl FnOnce(&mut VkListState)) {
+        if this.is_null() { return; }
+        let state = unsafe { &(*this.cast::<List>()).vk_state };
+        f(&mut state.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+    fn items<'a, T>(items: *const T, count: u32) -> &'a [T] {
+        if items.is_null() || count == 0 { return &[]; }
+        unsafe { std::slice::from_raw_parts(items, count as usize) }
+    }
+    pub(super) extern "win64" fn topology(this: This, t: u32) { with_vk(this, |s| s.topology = t); }
+    pub(super) extern "win64" fn viewports(this: This, count: u32, vps: *const VkViewport) { with_vk(this, |s| s.viewports = items(vps, count).to_vec()); }
+    pub(super) extern "win64" fn scissors(this: This, count: u32, rs: *const Rect) { with_vk(this, |s| s.scissors = items(rs, count).to_vec()); }
+    pub(super) extern "win64" fn targets(this: This, count: u32, handles: *const u64, one_range: u32, depth: *const u64) {
+        with_vk(this, |s| {
+            s.render_targets = [0; 8];
+            let n = (count as usize).min(8);
+            if !handles.is_null() && n > 0 {
+                if one_range != 0 { let base = unsafe { *handles }; for i in 0..n { s.render_targets[i] = base + (i as u64) * 128; } }
+                else { for (i, &h) in items(handles, n as u32).iter().enumerate() { s.render_targets[i] = h; } }
+            }
+            s.depth_target = if depth.is_null() { 0 } else { unsafe { *depth } };
+        });
+    }
+    pub(super) extern "win64" fn vertex_buffers(this: This, start: u32, count: u32, views: *const VertexView) {
+        with_vk(this, |s| {
+            let n = (count as usize).min(16usize.saturating_sub(start as usize));
+            if views.is_null() { for i in 0..n { s.vertex_buffers[start as usize + i] = None; } }
+            else { for (i, &v) in items(views, n as u32).iter().enumerate() { s.vertex_buffers[start as usize + i] = Some(v); } }
+        });
+    }
+    pub(super) extern "win64" fn index_buffer(this: This, view: *const IndexView) { with_vk(this, |s| s.index_buffer = unsafe { view.as_ref().copied() }); }
+    pub(super) extern "win64" fn graphics_view(this: This, slot: u32, addr: u64) { with_vk(this, |s| if (slot as usize) < 32 { s.graphics_views[slot as usize] = addr; }); }
+    pub(super) extern "win64" fn compute_view(this: This, slot: u32, addr: u64) { with_vk(this, |s| if (slot as usize) < 32 { s.compute_views[slot as usize] = addr; }); }
+    pub(super) extern "win64" fn graphics_constant(this: This, slot: u32, val: u32, off: u32) { with_vk(this, |s| if ((slot + off) as usize) < 64 { s.graphics_constants[(slot + off) as usize] = val; }); }
+    pub(super) extern "win64" fn compute_constant(this: This, slot: u32, val: u32, off: u32) { with_vk(this, |s| if ((slot + off) as usize) < 64 { s.compute_constants[(slot + off) as usize] = val; }); }
+    pub(super) extern "win64" fn graphics_constants(this: This, slot: u32, count: u32, vals: *const u32, off: u32) {
+        with_vk(this, |s| for (i, &v) in items(vals, count).iter().enumerate() { let idx = (slot + off) as usize + i; if idx < 64 { s.graphics_constants[idx] = v; } });
+    }
+    pub(super) extern "win64" fn compute_constants(this: This, slot: u32, count: u32, vals: *const u32, off: u32) {
+        with_vk(this, |s| for (i, &v) in items(vals, count).iter().enumerate() { let idx = (slot + off) as usize + i; if idx < 64 { s.compute_constants[idx] = v; } });
+    }
+    pub(super) extern "win64" fn draw(this: This, verts: u32, insts: u32, first: u32, first_inst: u32) {
+        super::count_draw(); with_vk(this, |s| { let _ = (s.pipeline, verts, insts, first, first_inst); });
+    }
+    pub(super) extern "win64" fn draw_indexed(this: This, idxs: u32, insts: u32, first: u32, base: i32, first_inst: u32) {
+        super::count_draw(); with_vk(this, |s| { let _ = (s.pipeline, idxs, insts, first, base, first_inst); });
+    }
+    pub(super) extern "win64" fn dispatch(this: This, x: u32, y: u32, z: u32) {
+        super::count_dispatch(); with_vk(this, |s| { let _ = (s.pipeline, x, y, z); });
+    }
+    pub(super) extern "win64" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) { super::count_draw(); let _ = (this, x, y, z); }
+    pub(super) extern "win64" fn dispatch_mesh_x(this: This, x: u32, _f: u64, _ind: u64, _p: u64) { super::count_draw(); let _ = (this, x); }
     pub(super) use super::ignored_state as blend_factor;
-    pub(super) use super::ignored_state as compute_constant;
-    pub(super) use super::ignored_state as compute_constants;
     pub(super) use super::ignored_state as compute_table;
-    pub(super) use super::ignored_state as compute_view;
-    pub(super) use super::ignored_state as graphics_constant;
-    pub(super) use super::ignored_state as graphics_constants;
     pub(super) use super::ignored_state as graphics_table;
-    pub(super) use super::ignored_state as graphics_view;
     pub(super) use super::ignored_state as heaps;
-    pub(super) use super::ignored_state as index_buffer;
-    pub(super) use super::ignored_state as scissors;
     pub(super) use super::ignored_state as stencil_ref;
     pub(super) use super::ignored_state as depth_bounds;
-    pub(super) use super::ignored_state as targets;
-    pub(super) use super::ignored_state as topology;
-    pub(super) use super::ignored_state as vertex_buffers;
-    pub(super) use super::ignored_state as viewports;
 }
 
 fn count_draw() {

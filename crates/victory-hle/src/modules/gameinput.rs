@@ -736,18 +736,95 @@ fn host() -> Box<dyn Source> {
 }
 
 #[cfg(not(windows))]
+static DEBUG_GAMEPAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(not(windows))]
+pub fn enable_gamepad_debug() { DEBUG_GAMEPAD.store(true, Ordering::Relaxed); let _ = &*HUB; }
+#[cfg(not(windows))]
 fn host() -> Box<dyn Source> {
-    struct Nothing;
-    impl Source for Nothing {
-        fn pad(&mut self, _: usize) -> Option<PadState> {
-            None
+    struct LinuxPad { fd: i32, twin_layout: bool, state: PadState }
+    impl Default for LinuxPad { fn default() -> Self { Self { fd: -1, twin_layout: false, state: PadState::default() } } }
+    struct LinuxHost { pads: [LinuxPad; PADS], scan_tick: u32 }
+    impl LinuxHost {
+        fn poll_slot(&mut self, slot: usize) -> Option<PadState> {
+            let pad = &mut self.pads[slot];
+            if pad.fd < 0 && self.scan_tick.is_multiple_of(64) {
+                let path = format!("/dev/input/js{slot}\0");
+                let fd = unsafe { libc::open(path.as_ptr().cast(), libc::O_RDONLY | libc::O_NONBLOCK) };
+                if fd >= 0 {
+                    let mut axes: u8 = 0;
+                    unsafe { libc::ioctl(fd, 0x80016a11, &mut axes) };
+                    pad.fd = fd; pad.twin_layout = axes > 0 && axes <= 6; pad.state = PadState::default();
+                    tracing::info!(slot, axes, twin = pad.twin_layout, "gameinput: connected /dev/input/js{slot}");
+                }
+            }
+            if pad.fd < 0 { return None; }
+            let mut ev = [0u8; 8];
+            loop {
+                let n = unsafe { libc::read(pad.fd, ev.as_mut_ptr().cast(), 8) };
+                if n == 8 {
+                    let val = i16::from_le_bytes([ev[4], ev[5]]);
+                    let raw_ty = ev[6];
+                    let ty = raw_ty & !0x80;
+                    let num = ev[7];
+                    if raw_ty & 0x80 == 0 && DEBUG_GAMEPAD.load(Ordering::Relaxed) && (ty == 1 || val.abs() > 8000) {
+                        tracing::info!(slot, ty, num, val, "window-test: gamepad");
+                    }
+                    if ty == 1 {
+                        if pad.twin_layout {
+                            let bit = match num { 0 => Y, 1 => B, 2 => A, 3 => X, 4 => LEFT_SHOULDER, 5 => RIGHT_SHOULDER, 8 => VIEW, 9 => MENU, 10 => LEFT_STICK, 11 => RIGHT_STICK, _ => 0 };
+                            if val != 0 { pad.state.buttons |= bit; } else { pad.state.buttons &= !bit; }
+                            if num == 6 { pad.state.left_trigger = if val != 0 { 1.0 } else { 0.0 }; }
+                            if num == 7 { pad.state.right_trigger = if val != 0 { 1.0 } else { 0.0 }; }
+                        } else {
+                            let bit = match num { 0 => A, 1 => B, 2 => X, 3 => Y, 4 => LEFT_SHOULDER, 5 => RIGHT_SHOULDER, 6 => VIEW, 7 => MENU, 9 => LEFT_STICK, 10 => RIGHT_STICK, _ => 0 };
+                            if val != 0 { pad.state.buttons |= bit; } else { pad.state.buttons &= !bit; }
+                        }
+                    } else if ty == 2 {
+                        let norm = (val as f32 / 32767.0).clamp(-1.0, 1.0);
+                        if pad.twin_layout {
+                            match num {
+                                0 => pad.state.left_x = norm, 1 => pad.state.left_y = -norm,
+                                2 => pad.state.right_x = norm, 3 => pad.state.right_y = -norm,
+                                4 => { pad.state.buttons &= !(LEFT | RIGHT); if val < -16000 { pad.state.buttons |= LEFT; } else if val > 16000 { pad.state.buttons |= RIGHT; } }
+                                5 => { pad.state.buttons &= !(UP | DOWN); if val < -16000 { pad.state.buttons |= UP; } else if val > 16000 { pad.state.buttons |= DOWN; } }
+                                _ => {}
+                            }
+                        } else {
+                            match num {
+                                0 => pad.state.left_x = norm, 1 => pad.state.left_y = -norm,
+                                2 => pad.state.left_trigger = ((norm + 1.0) * 0.5).clamp(0.0, 1.0),
+                                3 => pad.state.right_x = norm, 4 => pad.state.right_y = -norm,
+                                5 => pad.state.right_trigger = ((norm + 1.0) * 0.5).clamp(0.0, 1.0),
+                                6 => { pad.state.buttons &= !(LEFT | RIGHT); if val < -16000 { pad.state.buttons |= LEFT; } else if val > 16000 { pad.state.buttons |= RIGHT; } }
+                                7 => { pad.state.buttons &= !(UP | DOWN); if val < -16000 { pad.state.buttons |= UP; } else if val > 16000 { pad.state.buttons |= DOWN; } }
+                                _ => {}
+                            }
+                        }
+                    }
+                } else if n < 0 {
+                    let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                    if err == libc::EAGAIN || err == libc::EWOULDBLOCK { break; }
+                    unsafe { libc::close(pad.fd) }; pad.fd = -1; pad.state = PadState::default(); return None;
+                } else { break; }
+            }
+            Some(pad.state)
         }
-        fn keys(&mut self) -> Vec<KeyState> {
-            Vec::new()
-        }
-        fn rumble(&mut self, _: usize, _: u16, _: u16) {}
     }
-    Box::new(Nothing)
+    impl Source for LinuxHost {
+        fn pad(&mut self, slot: usize) -> Option<PadState> { if slot == 0 { self.scan_tick = self.scan_tick.wrapping_add(1); } self.poll_slot(slot) }
+        fn keys(&mut self) -> Vec<KeyState> { victory_gpu::pressed_virtual_keys().into_iter().map(|vk| KeyState { scan_code: vk as u32, code_point: 0, virtual_key: vk, dead_key: false }).collect() }
+        fn rumble(&mut self, _: usize, _: u16, _: u16) {}
+        fn mouse_pad(&mut self, active: bool) -> PadState {
+            if !active { let _ = victory_gpu::take_mouse_state(); return PadState::default(); }
+            let (_, _, dx, dy, btns) = victory_gpu::take_mouse_state();
+            let mut st = PadState { right_x: (dx * 0.05).clamp(-1.0, 1.0), right_y: (-dy * 0.05).clamp(-1.0, 1.0), ..PadState::default() };
+            if btns & 1 != 0 { st.right_trigger = 1.0; }
+            if btns & 2 != 0 { st.left_trigger = 1.0; }
+            if btns & 4 != 0 { st.buttons |= Y; }
+            st
+        }
+    }
+    Box::new(LinuxHost { pads: Default::default(), scan_tick: 0 })
 }
 
 static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(host()));

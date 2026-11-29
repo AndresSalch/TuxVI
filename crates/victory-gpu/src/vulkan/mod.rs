@@ -7,6 +7,7 @@ pub(crate) mod memory;
 pub(crate) mod exec;
 pub(crate) mod shader;
 pub(crate) mod present;
+pub(crate) mod demo_shaders;
 
 pub(crate) struct VulkanContext {
     pub(crate) entry: ash::Entry,

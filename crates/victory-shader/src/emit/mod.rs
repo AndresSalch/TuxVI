@@ -96,6 +96,7 @@ mod own_bits;
 mod permlane_tests;
 mod rect;
 mod sampler;
+pub mod spirv;
 mod shader;
 mod threading;
 #[cfg(windows)]

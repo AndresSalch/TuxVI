@@ -171,6 +171,10 @@ enum Command {
     Replay(replay::Replay),
     /// Show the resolved configuration and check it.
     Config,
+    #[cfg(not(windows))]
+    WindowTest,
+    #[cfg(not(windows))]
+    AudioTest,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -256,6 +260,10 @@ fn main() -> Result<()> {
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
         Command::Config => show_config(),
+        #[cfg(not(windows))]
+        Command::WindowTest => { victory_hle::enable_gamepad_debug(); victory_gpu::run_window_test() },
+        #[cfg(not(windows))]
+        Command::AudioTest => { victory_hle::modules::wasapi_linux::play_test_tone(); Ok(()) },
     }
 }
 

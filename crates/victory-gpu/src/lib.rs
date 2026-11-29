@@ -147,3 +147,9 @@ pub fn kernel_will_write(_address: usize, _len: usize) {}
 pub fn kernel_writing(_address: usize, _len: usize) {}
 #[cfg(not(windows))]
 pub fn title_memory_written(_address: usize, _len: usize, _dirty: bool) {}
+#[cfg(not(windows))]
+pub fn run_window_test() -> anyhow::Result<()> { vulkan::present::run_window_test() }
+#[cfg(not(windows))]
+pub fn pressed_virtual_keys() -> Vec<u8> { vulkan::present::pressed_virtual_keys() }
+#[cfg(not(windows))]
+pub fn take_mouse_state() -> (f32, f32, f32, f32, u8) { vulkan::present::take_mouse_state() }

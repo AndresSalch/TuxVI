@@ -44,6 +44,8 @@ pub mod ucrt_linux;
 #[cfg(not(windows))]
 pub mod win32_linux;
 #[cfg(not(windows))]
+pub mod wasapi_linux;
+#[cfg(not(windows))]
 pub use xmem_linux as xmem;
 pub mod xnetworking;
 pub mod xpackage;

@@ -160,3 +160,5 @@ mod tests {
         assert_eq!(r.classify("rpcrt4.dll", &name("RpcServerRegisterIf")), None);
     }
 }
+#[cfg(not(windows))]
+pub fn enable_gamepad_debug() { modules::gameinput::enable_gamepad_debug(); }
