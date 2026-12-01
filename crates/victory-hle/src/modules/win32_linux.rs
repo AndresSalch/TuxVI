@@ -31,6 +31,57 @@ impl Drop for ThreadRunningGuard {
     }
 }
 
+struct ThreadSpawnRequest {
+    stack_size: usize,
+    task: Box<dyn FnOnce() + Send + 'static>,
+    result: std::sync::mpsc::SyncSender<std::io::Result<()>>,
+}
+
+fn thread_spawner() -> Result<&'static std::sync::mpsc::Sender<ThreadSpawnRequest>, &'static str> {
+    static SPAWNER: OnceLock<Result<std::sync::mpsc::Sender<ThreadSpawnRequest>, String>> =
+        OnceLock::new();
+
+    SPAWNER
+        .get_or_init(|| {
+            let (sender, receiver) = std::sync::mpsc::channel::<ThreadSpawnRequest>();
+            let worker = std::thread::Builder::new()
+                .name("win32-thread-spawner".to_owned())
+                .spawn(move || {
+                    while let Ok(request) = receiver.recv() {
+                        let result = std::thread::Builder::new()
+                            .stack_size(request.stack_size)
+                            .spawn(request.task)
+                            .map(|thread| drop(thread));
+                        let _ = request.result.send(result);
+                    }
+                })
+                .map_err(|error| error.to_string())?;
+            drop(worker);
+            Ok(sender)
+        })
+        .as_ref()
+        .map_err(String::as_str)
+}
+
+fn spawn_win32_thread(
+    stack_size: usize,
+    task: impl FnOnce() + Send + 'static,
+) -> std::io::Result<()> {
+    let sender =
+        thread_spawner().map_err(|error| std::io::Error::new(std::io::ErrorKind::Other, error))?;
+    let (result_sender, result_receiver) = std::sync::mpsc::sync_channel(0);
+    sender
+        .send(ThreadSpawnRequest {
+            stack_size,
+            task: Box::new(task),
+            result: result_sender,
+        })
+        .map_err(|_| std::io::ErrorKind::BrokenPipe)?;
+    result_receiver
+        .recv()
+        .map_err(|_| std::io::ErrorKind::BrokenPipe)?
+}
+
 pub(crate) fn resolve_xbox_path(raw: &str) -> PathBuf {
     let s = raw.trim_start_matches(r"\\?\").replace('\\', "/");
     let lower = s.to_ascii_lowercase();
@@ -1037,10 +1088,45 @@ pub(crate) fn set_thread_priority(handle: *mut c_void, priority: i32) -> i32 {
         return 0;
     }
 
-    // Linux nice values can only lower scheduling priority without privileges.
-    // Keep Windows time-critical threads at the inherited priority and map
-    // lower relative priorities onto a modest positive nice range.
-    let desired_nice = ((15 - priority.clamp(-15, 15)) * 5 / 15).clamp(0, 19);
+    apply_linux_thread_priority(tid, priority)
+}
+
+fn linux_nice_for_priority(priority: i32) -> i32 {
+    let priority = priority.clamp(-15, 15);
+    match priority {
+        -15 => 19,
+        -14..=-3 => 19 - ((priority + 15) * 3 / 13),
+        -2..=2 => 16 - ((priority + 2) * 6 + 1) / 4,
+        3..=14 => 10 - ((priority - 2) * 10 + 6) / 13,
+        _ => 0,
+    }
+}
+
+fn linux_policy_for_priority(priority: i32) -> i32 {
+    match priority {
+        i32::MIN..=-15 => libc::SCHED_IDLE,
+        -14..=-10 => libc::SCHED_BATCH,
+        _ => libc::SCHED_OTHER,
+    }
+}
+
+fn apply_linux_thread_priority(tid: u32, priority: i32) -> i32 {
+    let desired_nice = linux_nice_for_priority(priority);
+    let desired_policy = linux_policy_for_priority(priority);
+    let current_policy = unsafe { libc::sched_getscheduler(tid as i32) };
+    if current_policy >= 0 && current_policy != desired_policy {
+        let param = libc::sched_param { sched_priority: 0 };
+        if unsafe { libc::sched_setscheduler(tid as i32, desired_policy, &param) } != 0 {
+            tracing::debug!(
+                tid,
+                priority,
+                desired_policy,
+                error = %std::io::Error::last_os_error(),
+                "SetThreadPriority could not change host scheduling policy"
+            );
+        }
+    }
+
     let current_nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, tid) };
     if current_nice < desired_nice {
         if unsafe { libc::setpriority(libc::PRIO_PROCESS, tid, desired_nice) } != 0 {
@@ -1053,14 +1139,21 @@ pub(crate) fn set_thread_priority(handle: *mut c_void, priority: i32) -> i32 {
             return 0;
         }
     } else if current_nice > desired_nice {
-        tracing::debug!(
+        tracing::warn!(
             tid,
             priority,
+            current_nice,
             desired_nice,
-            "host cannot raise a thread above its inherited priority"
+            "SetThreadPriority cannot raise a thread above its inherited priority without CAP_SYS_NICE; keeping its current nice value"
         );
     }
-    tracing::info!(tid, priority, desired_nice, "SetThreadPriority");
+    tracing::info!(
+        tid,
+        priority,
+        desired_nice,
+        desired_policy,
+        "SetThreadPriority"
+    );
     1
 }
 
@@ -1111,31 +1204,27 @@ pub extern "win64" fn CreateThread(
     let img_base = crate::runtime::main_image().unwrap_or(0);
     let child_tid = linux_tid.clone();
     let child_running = running.clone();
-    let spawn_result = std::thread::Builder::new()
-        .stack_size(16 * 1024 * 1024)
-        .spawn(move || {
-            let _done = ThreadDoneGuard(done_ev);
-            child_tid.store(
-                unsafe { libc::syscall(libc::SYS_gettid) as u32 },
-                std::sync::atomic::Ordering::Release,
-            );
-            victory_loader::linux::LoadedImage::init_thread_teb(img_base);
-            let mut gate = resume_ev.state.lock().unwrap_or_else(|e| e.into_inner());
-            while susp_cnt.load(std::sync::atomic::Ordering::Acquire) > 0 || !*gate {
-                gate = resume_ev.cv.wait(gate).unwrap_or_else(|e| e.into_inner());
-            }
-            if start != 0 {
-                child_running.store(true, std::sync::atomic::Ordering::Release);
-            }
-            drop(gate);
-            let _thread_notifications = victory_loader::linux::ThreadAttachGuard::new();
-            if start != 0 {
-                let _running = ThreadRunningGuard(child_running);
-                let func: unsafe extern "win64" fn(usize) -> u32 =
-                    unsafe { std::mem::transmute(start) };
-                unsafe { func(param) };
-            }
-        });
+    let spawn_result = spawn_win32_thread(16 * 1024 * 1024, move || {
+        let _done = ThreadDoneGuard(done_ev);
+        let linux_tid = unsafe { libc::syscall(libc::SYS_gettid) as u32 };
+        child_tid.store(linux_tid, std::sync::atomic::Ordering::Release);
+        victory_loader::linux::LoadedImage::init_thread_teb(img_base);
+        let mut gate = resume_ev.state.lock().unwrap_or_else(|e| e.into_inner());
+        while susp_cnt.load(std::sync::atomic::Ordering::Acquire) > 0 || !*gate {
+            gate = resume_ev.cv.wait(gate).unwrap_or_else(|e| e.into_inner());
+        }
+        if start != 0 {
+            child_running.store(true, std::sync::atomic::Ordering::Release);
+        }
+        drop(gate);
+        let _thread_notifications = victory_loader::linux::ThreadAttachGuard::new();
+        if start != 0 {
+            let _running = ThreadRunningGuard(child_running);
+            let func: unsafe extern "win64" fn(usize) -> u32 =
+                unsafe { std::mem::transmute(start) };
+            unsafe { func(param) };
+        }
+    });
     if let Err(error) = spawn_result {
         tracing::error!(%error, thread_handle = h, "failed to spawn title thread");
         thread_suspend_map()
@@ -1998,6 +2087,8 @@ pub extern "win64" fn VirtualAlloc(
 
 #[cfg(test)]
 mod virtual_alloc_tests {
+    use std::ffi::c_void;
+
     #[test]
     fn virtual_alloc_forwards_page_protection() {
         let address = super::VirtualAlloc(std::ptr::null_mut(), 4096, 0x3000, 0x01);
@@ -2020,6 +2111,27 @@ mod virtual_alloc_tests {
         super::super::xmem_linux::title_virtual_free(address as *mut _, 0, 0x8000);
 
         assert_eq!(permissions.as_deref(), Some("---p"));
+    }
+
+    #[test]
+    fn virtual_alloc_reserves_and_commits_small_ranges() {
+        let address = super::VirtualAlloc(std::ptr::null_mut(), 1, 0x2000, 0x01);
+        assert!(!address.is_null());
+        assert_eq!(address as usize % 65536, 0);
+        assert_eq!(
+            super::VirtualAlloc(
+                address.cast::<u8>().wrapping_add(4096).cast(),
+                4096,
+                0x1000,
+                0x04
+            ),
+            address.cast::<u8>().wrapping_add(4096).cast::<c_void>()
+        );
+        unsafe {
+            address.cast::<u8>().add(4096).write(0x5a);
+            assert_eq!(address.cast::<u8>().add(4096).read(), 0x5a);
+        }
+        assert_eq!(super::VirtualFree(address, 0, 0x8000), 1);
     }
 }
 
@@ -2770,6 +2882,9 @@ unsafe extern "win64" fn co_create_instance(
     0x8000_4002_u32 as i32
 }
 pub(crate) fn module() -> HleModule {
+    if let Err(error) = thread_spawner() {
+        tracing::error!(%error, "failed to initialize the nice-zero Win32 thread spawner");
+    }
     HleModule {
         name: "win32_linux",
         dlls: &[
@@ -3981,10 +4096,100 @@ mod tests {
 
     static WORK_CALLBACK_FINISHED: AtomicBool = AtomicBool::new(false);
 
+    #[test]
+    fn windows_thread_priorities_map_across_linux_nice_range() {
+        let cases = [(-15, 19), (-1, 15), (0, 13), (1, 12), (2, 10), (15, 0)];
+        for (priority, nice) in cases {
+            assert_eq!(linux_nice_for_priority(priority), nice);
+        }
+        assert_eq!(linux_nice_for_priority(16), 0);
+        assert_eq!(linux_nice_for_priority(-20), 19);
+        assert_eq!(linux_policy_for_priority(-15), libc::SCHED_IDLE);
+        assert_eq!(linux_policy_for_priority(-10), libc::SCHED_BATCH);
+        assert_eq!(linux_policy_for_priority(-9), libc::SCHED_OTHER);
+    }
+
+    #[test]
+    fn suspended_new_threads_apply_requested_priority_before_running() {
+        let (sender, receiver) = mpsc::channel::<i32>();
+        let handle = CreateThread(
+            std::ptr::null_mut(),
+            0,
+            report_thread_nice as usize,
+            Box::into_raw(Box::new(sender)) as usize,
+            0x4,
+            std::ptr::null_mut(),
+        );
+        assert_ne!(handle, 0);
+        assert_eq!(set_thread_priority(handle as *mut c_void, 1), 1);
+        assert_eq!(ResumeThread(handle), 1);
+        assert_eq!(
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            linux_nice_for_priority(1)
+        );
+        assert_eq!(WaitForSingleObject(handle, u32::MAX), 0);
+    }
+
+    #[test]
+    fn lowered_parent_spawns_time_critical_thread_at_nice_zero() {
+        thread_spawner().expect("initialize the nice-zero thread spawner");
+
+        std::thread::spawn(|| {
+            let parent_tid = unsafe { libc::syscall(libc::SYS_gettid) as libc::id_t };
+            let parent_nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, parent_tid) };
+            if parent_nice < 12 {
+                assert_eq!(
+                    unsafe { libc::setpriority(libc::PRIO_PROCESS, parent_tid, 12) },
+                    0,
+                    "lower test parent priority"
+                );
+            }
+            let parent_nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, parent_tid) };
+            assert!(parent_nice > 0);
+            assert_eq!(set_thread_priority((-2isize) as *mut c_void, 15), 1);
+            assert_eq!(
+                unsafe { libc::getpriority(libc::PRIO_PROCESS, parent_tid) },
+                parent_nice
+            );
+
+            let (sender, receiver) = mpsc::channel::<i32>();
+            let handle = CreateThread(
+                std::ptr::null_mut(),
+                0,
+                report_thread_nice as usize,
+                Box::into_raw(Box::new(sender)) as usize,
+                0x4,
+                std::ptr::null_mut(),
+            );
+            assert_ne!(handle, 0);
+            let priority_result = set_thread_priority(handle as *mut c_void, 15);
+            assert_eq!(ResumeThread(handle), 1);
+            let child_nice = receiver
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            assert_eq!(WaitForSingleObject(handle, u32::MAX), 0);
+
+            assert_eq!(priority_result, 1);
+            assert_eq!(child_nice, 0);
+        })
+        .join()
+        .expect("lower-priority parent thread test");
+    }
+
     unsafe extern "win64" fn gated_thread(param: usize) -> u32 {
         let gate = unsafe { Box::from_raw(param as *mut ThreadGate) };
         gate.started.send(()).unwrap();
         gate.release.recv().unwrap();
+        0
+    }
+
+    unsafe extern "win64" fn report_thread_nice(param: usize) -> u32 {
+        let sender = unsafe { Box::from_raw(param as *mut Sender<i32>) };
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) as u32 };
+        let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, tid) };
+        sender.send(nice).unwrap();
         0
     }
 

@@ -59,6 +59,16 @@ pub extern "win64" fn c_memcmp(a: *const c_void, b: *const c_void, n: usize) -> 
 pub extern "win64" fn GetProcessHeap() -> *mut c_void {
     0x1000 as *mut c_void
 }
+pub extern "win64" fn HeapCreate(
+    _options: u32,
+    initial_size: usize,
+    maximum_size: usize,
+) -> *mut c_void {
+    if maximum_size != 0 && initial_size > maximum_size {
+        return std::ptr::null_mut();
+    }
+    GetProcessHeap()
+}
 pub extern "win64" fn HeapAlloc(_heap: *mut c_void, flags: u32, size: usize) -> *mut c_void {
     let ptr = unsafe { libc::malloc(size.max(1)) };
     if !ptr.is_null() && (flags & 0x8) != 0 {
@@ -1151,6 +1161,7 @@ HleExport { name: "memmove", address: c_memmove as *const () as usize },
 HleExport { name: "memset", address: c_memset as *const () as usize },
 HleExport { name: "memcmp", address: c_memcmp as *const () as usize },
 HleExport { name: "GetProcessHeap", address: GetProcessHeap as *const () as usize },
+HleExport { name: "HeapCreate", address: HeapCreate as *const () as usize },
 HleExport { name: "HeapAlloc", address: HeapAlloc as *const () as usize },
 HleExport { name: "HeapReAlloc", address: HeapReAlloc as *const () as usize },
 HleExport { name: "HeapFree", address: HeapFree as *const () as usize },
@@ -1332,4 +1343,24 @@ unsafe extern "C" {
     fn modff(x: f32, i: *mut f32) -> f32;
     fn nextafterf(x: f32, y: f32) -> f32;
     fn remainderf(x: f32, y: f32) -> f32;
+}
+
+#[cfg(test)]
+mod heap_tests {
+    use super::*;
+
+    #[test]
+    fn created_heaps_use_the_malloc_backed_process_heap() {
+        let heap = HeapCreate(0, 0, 0);
+        assert_eq!(heap, GetProcessHeap());
+        let allocation = HeapAlloc(heap, 0x8, 32);
+        assert!(!allocation.is_null());
+        assert!(
+            unsafe { std::slice::from_raw_parts(allocation.cast::<u8>(), 32) }
+                .iter()
+                .all(|&byte| byte == 0)
+        );
+        assert_eq!(HeapFree(heap, 0, allocation), 1);
+        assert!(HeapCreate(0, 2, 1).is_null());
+    }
 }

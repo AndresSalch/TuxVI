@@ -74,6 +74,68 @@ pub extern "win64" fn XMemVirtualAlloc(
     protect: u32,
     flags: u64,
 ) -> *mut c_void {
+    xmem_virtual_alloc(base, size, kind, protect, flags, PAGE)
+}
+
+fn round_up(value: usize, alignment: usize) -> Option<usize> {
+    value
+        .checked_add(alignment.checked_sub(1)?)
+        .map(|value| value & !(alignment - 1))
+}
+
+fn mmap_aligned(
+    hint: *mut c_void,
+    size: usize,
+    prot: i32,
+    flags: i32,
+    alignment: usize,
+    max_end: Option<usize>,
+) -> *mut c_void {
+    let Some(map_len) = size.checked_add(alignment - 1) else {
+        return MAP_FAILED;
+    };
+    let mapping = unsafe { mmap(hint, map_len, prot, flags, -1, 0) };
+    if mapping == MAP_FAILED || mapping.is_null() {
+        return MAP_FAILED;
+    }
+    let start = mapping as usize;
+    let Some(aligned_start) = round_up(start, alignment) else {
+        unsafe { munmap(mapping, map_len) };
+        return MAP_FAILED;
+    };
+    let Some(end) = aligned_start.checked_add(size) else {
+        unsafe { munmap(mapping, map_len) };
+        return MAP_FAILED;
+    };
+    let Some(mapping_end) = start.checked_add(map_len) else {
+        unsafe { munmap(mapping, map_len) };
+        return MAP_FAILED;
+    };
+    if end > mapping_end || max_end.is_some_and(|max_end| end > max_end) {
+        unsafe { munmap(mapping, map_len) };
+        return MAP_FAILED;
+    }
+    let prefix = aligned_start - start;
+    let suffix = mapping_end - end;
+    if prefix > 0 && unsafe { munmap(mapping, prefix) } != 0 {
+        unsafe { munmap(mapping, map_len) };
+        return MAP_FAILED;
+    }
+    if suffix > 0 && unsafe { munmap(end as *mut c_void, suffix) } != 0 {
+        unsafe { munmap(aligned_start as *mut c_void, size) };
+        return MAP_FAILED;
+    }
+    aligned_start as *mut c_void
+}
+
+fn xmem_virtual_alloc(
+    base: *mut c_void,
+    size: usize,
+    kind: u32,
+    protect: u32,
+    flags: u64,
+    requested_alignment: usize,
+) -> *mut c_void {
     if size == 0 {
         return null_mut();
     }
@@ -85,8 +147,13 @@ pub extern "win64" fn XMemVirtualAlloc(
     };
     // Pure MEM_COMMIT (0x1000) without MEM_RESERVE (0x2000) on existing range: mprotect in-place!
     if !base.is_null() && (kind & 0x2000) == 0 && (kind & 0x1000) != 0 {
-        let page_start = (base as usize) & !0xfff;
-        let end = (base as usize + size + 0xfff) & !0xfff;
+        const HOST_PAGE: usize = 4096;
+        let address = base as usize;
+        let Some(end) = address.checked_add(size).and_then(|end| round_up(end, HOST_PAGE)) else {
+            tracing::warn!(base = ?base, size, "XMemVirtualAlloc commit range overflow");
+            return null_mut();
+        };
+        let page_start = address & !(HOST_PAGE - 1);
         if unsafe { mprotect(page_start as *mut c_void, end - page_start, prot) } != 0 {
             tracing::warn!(
                 base = ?base,
@@ -101,15 +168,30 @@ pub extern "win64" fn XMemVirtualAlloc(
     let align = if (kind & 0x2000_0000) != 0 && (kind & 0x40_0000) == 0 {
         2 * 1024 * 1024
     } else {
-        PAGE
+        requested_alignment.max(PAGE)
+    }
+    .max(PAGE);
+    if !align.is_power_of_two() {
+        tracing::warn!(alignment = align, "XMemVirtualAlloc received invalid alignment");
+        return null_mut();
+    }
+    let Some(aligned_size) = round_up(size, align) else {
+        tracing::warn!(size, alignment = align, "XMemVirtualAlloc size overflow");
+        return null_mut();
     };
-    let aligned_size = size.next_multiple_of(align);
     let mut state = XMEM_STATE.lock().unwrap();
     let is_32 = (flags & (3 << 32)) != 0;
     let map_flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
     let addr = if !base.is_null() {
         let requested_start = base as usize;
-        let requested_end = requested_start.saturating_add(aligned_size);
+        let Some(requested_end) = requested_start.checked_add(aligned_size) else {
+            tracing::warn!(requested = ?base, size = aligned_size, "XMemVirtualAlloc requested range overflow");
+            return null_mut();
+        };
+        if !requested_start.is_multiple_of(align) {
+            tracing::warn!(requested = ?base, alignment = align, "XMemVirtualAlloc requested address is misaligned");
+            return null_mut();
+        }
         let contained = state.allocs.iter().any(|&(start, len)| {
             start <= requested_start && requested_end <= start.saturating_add(len)
         });
@@ -145,23 +227,48 @@ pub extern "win64" fn XMemVirtualAlloc(
         }
         p
     } else if is_32 {
-        let hint = state.next_va_32.next_multiple_of(align);
-        let mut p = unsafe { mmap(null_mut(), aligned_size, prot, map_flags | MAP_32BIT, -1, 0) };
-        if p == MAP_FAILED || p.is_null() || (p as usize) + aligned_size > 0xffff_ffff {
-            if p != MAP_FAILED && !p.is_null() {
-                unsafe { munmap(p, aligned_size) };
-            }
-            p = unsafe { mmap(hint as *mut c_void, aligned_size, prot, map_flags, -1, 0) };
+        let hint = round_up(state.next_va_32, align).unwrap_or(state.next_va_32);
+        let mut p = mmap_aligned(
+            null_mut(),
+            aligned_size,
+            prot,
+            map_flags | MAP_32BIT,
+            align,
+            Some(1usize << 32),
+        );
+        if p == MAP_FAILED {
+            p = mmap_aligned(
+                hint as *mut c_void,
+                aligned_size,
+                prot,
+                map_flags,
+                align,
+                Some(1usize << 32),
+            );
         }
-        if p != MAP_FAILED && !p.is_null() {
-            state.next_va_32 = (p as usize + aligned_size).next_multiple_of(PAGE);
+        if p == MAP_FAILED || p.is_null() {
+            return null_mut();
         }
+        state.next_va_32 = (p as usize)
+            .checked_add(aligned_size)
+            .and_then(|end| round_up(end, PAGE))
+            .unwrap_or(state.next_va_32);
         p
     } else {
-        let hint = state.next_va_40.next_multiple_of(align);
-        let p = unsafe { mmap(hint as *mut c_void, aligned_size, prot, map_flags, -1, 0) };
+        let hint = round_up(state.next_va_40, align).unwrap_or(state.next_va_40);
+        let p = mmap_aligned(
+            hint as *mut c_void,
+            aligned_size,
+            prot,
+            map_flags,
+            align,
+            None,
+        );
         if p != MAP_FAILED && !p.is_null() {
-            state.next_va_40 = (p as usize + aligned_size).next_multiple_of(2 * 1024 * 1024);
+            state.next_va_40 = (p as usize)
+                .checked_add(aligned_size)
+                .and_then(|end| round_up(end, 2 * 1024 * 1024))
+                .unwrap_or(state.next_va_40);
         }
         p
     };
@@ -317,8 +424,11 @@ pub extern "win64" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_v
     } else {
         16
     };
-    let total = size.max(1).next_multiple_of(align);
-    XMemVirtualAlloc(null_mut(), total, 0x3000, 0x04, flags)
+    let Some(total) = round_up(size.max(1), align) else {
+        tracing::warn!(size, alignment = align, "XMemAllocDefault size overflow");
+        return null_mut();
+    };
+    xmem_virtual_alloc(null_mut(), total, 0x3000, 0x04, flags, align)
 }
 
 pub extern "win64" fn XMemFree(address: *mut c_void, attributes: u64) -> i32 {
@@ -1024,6 +1134,35 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_allocations_handle_zero_size_and_requested_alignment() {
+        let zero = XMemAllocDefault(0, 0);
+        assert!(!zero.is_null());
+        assert_eq!(XMemFreeDefault(zero, 0), 1);
+
+        let alignment = 1usize << 20;
+        let aligned = XMemAllocDefault(123, 20 << 24);
+        assert!(!aligned.is_null());
+        assert_eq!(aligned as usize % alignment, 0);
+        unsafe {
+            aligned.cast::<u8>().write(0xa5);
+            assert_eq!(aligned.cast::<u8>().read(), 0xa5);
+        }
+        assert_eq!(XMemFreeDefault(aligned, 0), 1);
+
+        assert!(XMemAllocDefault(usize::MAX, 0).is_null());
+    }
+
+    #[test]
+    fn virtual_allocation_rejects_overflow_and_honors_alignment() {
+        assert!(XMemVirtualAlloc(null_mut(), usize::MAX, 0x3000, 0x04, 0).is_null());
+        let alignment = 2 * 1024 * 1024;
+        let address = XMemVirtualAlloc(null_mut(), 1, 0x2000_3000, 0x04, 0);
+        assert!(!address.is_null());
+        assert_eq!(address as usize % alignment, 0);
+        assert_eq!(title_virtual_free(address, 0, 0x8000), 1);
+    }
 
     #[test]
     fn explicit_xmem_mapping_can_replace_a_contained_large_page_range() {

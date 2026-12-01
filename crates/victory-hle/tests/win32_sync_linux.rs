@@ -100,7 +100,7 @@ fn below_normal_thread_priority_maps_to_host_nice() {
             1
         );
         let tid = unsafe { libc::syscall(libc::SYS_gettid) as u32 };
-        assert_eq!(unsafe { libc::getpriority(libc::PRIO_PROCESS, tid) }, 5);
+        assert_eq!(unsafe { libc::getpriority(libc::PRIO_PROCESS, tid) }, 15);
     })
     .join()
     .unwrap();
@@ -114,7 +114,7 @@ fn ordinary_thread_priority_is_lowered_relative_to_time_critical() {
             1
         );
         let tid = unsafe { libc::syscall(libc::SYS_gettid) as u32 };
-        assert_eq!(unsafe { libc::getpriority(libc::PRIO_PROCESS, tid) }, 4);
+        assert_eq!(unsafe { libc::getpriority(libc::PRIO_PROCESS, tid) }, 12);
     })
     .join()
     .unwrap();
