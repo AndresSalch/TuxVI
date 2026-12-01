@@ -1,6 +1,6 @@
 # TuxVI
 
-TuxVI is a Linux port and compatibility layer focused on booting and running Grand Theft Auto VI (Xbox Series X / Scarlett build) natively on Linux.
+TuxVI is a Linux port and compatibility layer focused on booting and running an Xbox game (Xbox Series X / Scarlett build) natively on Linux.
 
 ## Project Overview
 
