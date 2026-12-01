@@ -32,6 +32,21 @@ pub(crate) struct DescriptorSets {
     pub(crate) sets: Vec<vk::DescriptorSet>,
 }
 
+fn has_spirv_opcode(words: &[u32], opcode: u16) -> bool {
+    let mut cursor = 5;
+    while cursor < words.len() {
+        let count = (words[cursor] >> 16) as usize;
+        if count == 0 || cursor + count > words.len() {
+            return false;
+        }
+        if words[cursor] as u16 == opcode {
+            return true;
+        }
+        cursor += count;
+    }
+    false
+}
+
 impl VulkanContext {
     pub(crate) fn create_d3d12_sampler(&self, description: [u32; 13]) -> Result<vk::Sampler> {
         let [
@@ -145,6 +160,9 @@ impl VulkanContext {
                         DescriptorValue::Buffer(_)
                     ) | (
                         SpirvDescriptorKind::SampledImage2d
+                            | SpirvDescriptorKind::SampledImage3d
+                            | SpirvDescriptorKind::SampledImageCube
+                            | SpirvDescriptorKind::SampledImage2dArray
                             | SpirvDescriptorKind::StorageImage2d
                             | SpirvDescriptorKind::Sampler,
                         DescriptorValue::Image(_)
@@ -162,7 +180,10 @@ impl VulkanContext {
         let descriptor_type = |kind| match kind {
             SpirvDescriptorKind::UniformBuffer => vk::DescriptorType::UNIFORM_BUFFER,
             SpirvDescriptorKind::StorageBuffer => vk::DescriptorType::STORAGE_BUFFER,
-            SpirvDescriptorKind::SampledImage2d => vk::DescriptorType::SAMPLED_IMAGE,
+            SpirvDescriptorKind::SampledImage2d
+            | SpirvDescriptorKind::SampledImage3d
+            | SpirvDescriptorKind::SampledImageCube
+            | SpirvDescriptorKind::SampledImage2dArray => vk::DescriptorType::SAMPLED_IMAGE,
             SpirvDescriptorKind::StorageImage2d => vk::DescriptorType::STORAGE_IMAGE,
             SpirvDescriptorKind::Sampler => vk::DescriptorType::SAMPLER,
         };
@@ -283,7 +304,10 @@ impl VulkanContext {
             let descriptor_type = match descriptor.kind {
                 SpirvDescriptorKind::UniformBuffer => vk::DescriptorType::UNIFORM_BUFFER,
                 SpirvDescriptorKind::StorageBuffer => vk::DescriptorType::STORAGE_BUFFER,
-                SpirvDescriptorKind::SampledImage2d => vk::DescriptorType::SAMPLED_IMAGE,
+                SpirvDescriptorKind::SampledImage2d
+                | SpirvDescriptorKind::SampledImage3d
+                | SpirvDescriptorKind::SampledImageCube
+                | SpirvDescriptorKind::SampledImage2dArray => vk::DescriptorType::SAMPLED_IMAGE,
                 SpirvDescriptorKind::StorageImage2d => vk::DescriptorType::STORAGE_IMAGE,
                 SpirvDescriptorKind::Sampler => vk::DescriptorType::SAMPLER,
             };
@@ -426,6 +450,7 @@ impl VulkanContext {
                 push_constants,
             );
         }
+
         anyhow::ensure!(
             descriptors.iter().all(|descriptor| matches!(
                 descriptor.kind,
@@ -588,6 +613,90 @@ impl VulkanContext {
             device.cmd_dispatch(cmd, groups[0], groups[1], groups[2]);
         });
         unsafe { self.device.destroy_descriptor_pool(pool, None) };
+        self.destroy_compute_pipeline(pipeline);
+        result
+    }
+
+    pub(crate) fn dispatch_compute_sync_with_descriptor_values(
+        &self,
+        spirv: &[u32],
+        descriptors: &[SpirvDescriptor],
+        values: &[DescriptorValue],
+        groups: [u32; 3],
+        push_constants: &[u32],
+    ) -> Result<()> {
+        anyhow::ensure!(
+            groups.iter().all(|&count| count > 0),
+            "empty compute dispatch"
+        );
+        anyhow::ensure!(
+            descriptors.iter().all(|descriptor| matches!(
+                descriptor.kind,
+                SpirvDescriptorKind::UniformBuffer
+                    | SpirvDescriptorKind::StorageBuffer
+                    | SpirvDescriptorKind::StorageImage2d
+            )),
+            "compute dispatch uses an unsupported descriptor type"
+        );
+        if descriptors
+            .iter()
+            .any(|descriptor| descriptor.kind == SpirvDescriptorKind::StorageImage2d)
+        {
+            anyhow::ensure!(
+                self.has_storage_image_write_without_format,
+                "Vulkan device does not support storage-image writes without a format"
+            );
+        }
+        if descriptors
+            .iter()
+            .any(|descriptor| descriptor.kind == SpirvDescriptorKind::StorageImage2d)
+            && has_spirv_opcode(spirv, 98)
+        {
+            anyhow::ensure!(
+                self.has_storage_image_read_without_format,
+                "Vulkan device does not support storage-image reads without a format"
+            );
+        }
+        let pipeline = self.create_compute_pipeline_with_descriptors(
+            spirv,
+            descriptors,
+            (push_constants.len() * std::mem::size_of::<u32>()) as u32,
+        )?;
+        let sets = match self.create_descriptor_sets(&pipeline.set_layouts, descriptors, values) {
+            Ok(sets) => sets,
+            Err(error) => {
+                self.destroy_compute_pipeline(pipeline);
+                return Err(error);
+            }
+        };
+        let result = self.run_one_shot(|device, cmd| unsafe {
+            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline.pipeline);
+            if !sets.sets.is_empty() {
+                device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    pipeline.layout,
+                    0,
+                    &sets.sets,
+                    &[],
+                );
+            }
+            if !push_constants.is_empty() {
+                let bytes = std::slice::from_raw_parts(
+                    push_constants.as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(push_constants),
+                );
+                device.cmd_push_constants(
+                    cmd,
+                    pipeline.layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    bytes,
+                );
+            }
+            device.cmd_dispatch(cmd, groups[0], groups[1], groups[2]);
+        });
+        self.destroy_descriptor_sets(sets);
         self.destroy_compute_pipeline(pipeline);
         result
     }
@@ -1017,6 +1126,118 @@ mod tests {
         }
         vk.destroy_host_buffer(buffer);
         result.expect("dispatching descriptor-backed compute shader");
+    }
+
+    #[test]
+    fn compute_storage_image_write_is_read_back_when_vulkan_supports_it() {
+        use std::{fs, process::Command};
+
+        let Ok(context) = crate::vulkan::context() else {
+            eprintln!("Skipping Vulkan storage-image test: no Vulkan 1.3 device");
+            return;
+        };
+        if !context.has_storage_image_write_without_format {
+            eprintln!("Skipping Vulkan storage-image test: storage-image writes are unsupported");
+            return;
+        }
+        let format_properties = unsafe {
+            context.instance.get_physical_device_format_properties(
+                context.physical_device,
+                vk::Format::R8G8B8A8_UNORM,
+            )
+        };
+        let required = vk::FormatFeatureFlags::STORAGE_IMAGE | vk::FormatFeatureFlags::TRANSFER_SRC;
+        if !format_properties.optimal_tiling_features.contains(required) {
+            eprintln!("Skipping Vulkan storage-image test: RGBA8 storage is unsupported");
+            return;
+        }
+        if Command::new("spirv-as").arg("--version").output().is_err() {
+            eprintln!("Skipping Vulkan storage-image test: spirv-as is unavailable");
+            return;
+        }
+        let temp = tempfile::tempdir().expect("creating temporary SPIR-V directory");
+        let source = temp.path().join("storage-image.comp.spvasm");
+        let binary = temp.path().join("storage-image.comp.spv");
+        fs::write(
+            &source,
+            r#"
+                OpCapability Shader
+                OpCapability StorageImageWriteWithoutFormat
+                OpMemoryModel Logical GLSL450
+                OpEntryPoint GLCompute %main "main"
+                OpExecutionMode %main LocalSize 1 1 1
+                OpDecorate %image DescriptorSet 0
+                OpDecorate %image Binding 0
+                %void = OpTypeVoid
+                %function = OpTypeFunction %void
+                %float = OpTypeFloat 32
+                %int = OpTypeInt 32 1
+                %v2int = OpTypeVector %int 2
+                %v4float = OpTypeVector %float 4
+                %image_type = OpTypeImage %float 2D 0 0 0 2 Unknown
+                %image_pointer = OpTypePointer UniformConstant %image_type
+                %image = OpVariable %image_pointer UniformConstant
+                %zero = OpConstant %int 0
+                %coord = OpConstantComposite %v2int %zero %zero
+                %red = OpConstant %float 1
+                %green = OpConstant %float 0.125
+                %blue = OpConstant %float 0.25
+                %alpha = OpConstant %float 1
+                %color = OpConstantComposite %v4float %red %green %blue %alpha
+                %main = OpFunction %void None %function
+                %entry = OpLabel
+                %loaded_image = OpLoad %image_type %image
+                OpImageWrite %loaded_image %coord %color
+                OpReturn
+                OpFunctionEnd
+            "#,
+        )
+        .expect("writing SPIR-V storage-image assembly");
+        let assembled = Command::new("spirv-as")
+            .args(["--target-env", "vulkan1.3", "-o"])
+            .arg(&binary)
+            .arg(&source)
+            .status()
+            .expect("running spirv-as");
+        assert!(assembled.success(), "assembling the storage-image shader");
+        let bytes = fs::read(binary).expect("reading assembled storage-image shader");
+        let words = bytes
+            .chunks_exact(4)
+            .map(|word| u32::from_le_bytes(word.try_into().expect("4-byte SPIR-V word")))
+            .collect::<Vec<_>>();
+        let mut image =
+            crate::vulkan::image::VulkanImage::new(context, 1, 1, vk::Format::R8G8B8A8_UNORM)
+                .expect("creating storage-image test target");
+        image
+            .prepare_storage(context)
+            .expect("transitioning storage-image test target");
+        let descriptors = [SpirvDescriptor {
+            site: (0, 0),
+            role: victory_shader::resource::Role::Resource,
+            static_sampler: false,
+            set: 0,
+            binding: 0,
+            kind: SpirvDescriptorKind::StorageImage2d,
+        }];
+        let values = [DescriptorValue::Image(
+            vk::DescriptorImageInfo::default()
+                .image_view(image.view)
+                .image_layout(image.layout),
+        )];
+        context
+            .dispatch_compute_sync_with_descriptor_values(
+                &words,
+                &descriptors,
+                &values,
+                [1; 3],
+                &[],
+            )
+            .expect("dispatching storage-image write");
+        let pixels = image
+            .readback_rgba(context)
+            .expect("reading back storage-image output");
+        assert_eq!(&pixels, &[255, 32, 64, 255]);
+        image.destroy(context);
     }
 
     #[test]

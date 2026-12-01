@@ -3124,7 +3124,11 @@ fn run_vk_draw(
                 ));
                 temporary.buffers.push(buffer);
             }
-            Kind::SampledImage2d | Kind::StorageImage2d => {
+            Kind::SampledImage2d
+            | Kind::SampledImage3d
+            | Kind::SampledImageCube
+            | Kind::SampledImage2dArray
+            | Kind::StorageImage2d => {
                 let resource = match view {
                     Some(crate::descriptor::View::Shader(resource, _))
                     | Some(crate::descriptor::View::Unordered(resource, _, _)) => resource as This,
@@ -3132,7 +3136,13 @@ fn run_vk_draw(
                 };
                 temporary._resources.push(VkResource::retain(resource));
                 let image_info = crate::resource::with_vulkan_image(resource, |image, context| {
-                    if descriptor.kind == Kind::SampledImage2d {
+                    if matches!(
+                        descriptor.kind,
+                        Kind::SampledImage2d
+                            | Kind::SampledImage3d
+                            | Kind::SampledImageCube
+                            | Kind::SampledImage2dArray
+                    ) {
                         image.prepare_sampled(context)?;
                     } else {
                         image.prepare_storage(context)?;
@@ -3267,7 +3277,10 @@ fn run_vk_dispatch(
         .transpose()?;
     let mut buffers = Vec::with_capacity(shader.descriptors.len());
     let result = (|| {
-        let mut bindings = Vec::with_capacity(shader.descriptors.len());
+        use crate::vulkan::shader::DescriptorValue;
+        use victory_shader::emit::spirv::SpirvDescriptorKind as Kind;
+
+        let mut descriptor_values = Vec::with_capacity(shader.descriptors.len());
         let mut retained_resources = Vec::new();
         for descriptor in &shader.descriptors {
             let slot = descriptor.set as usize;
@@ -3293,50 +3306,87 @@ fn run_vk_dispatch(
                 }
                 _ => views[slot],
             };
-            let (resource, pointer, size) = if matches!(
+            let view = if matches!(
                 &root_parameter.kind,
                 crate::root::VulkanRootParameterKind::Table(_)
             ) {
-                let view = crate::descriptor::view(handle).ok_or_else(|| {
+                Some(crate::descriptor::view(handle).ok_or_else(|| {
                     anyhow::anyhow!("missing D3D12 view at descriptor {handle:#x}")
-                })?;
-                match view {
-                    crate::descriptor::View::Constant(address, size) => {
-                        resolve_vulkan_buffer_address(address, u64::from(size))?
-                    }
-                    crate::descriptor::View::Shader(resource, _)
-                    | crate::descriptor::View::Unordered(resource, _, _) => {
-                        let resource = resource as This;
-                        let (pointer, size) = crate::resource::buffer_bytes(resource)
-                            .ok_or_else(|| anyhow::anyhow!("descriptor is not a buffer view"))?;
-                        (resource, pointer, size)
-                    }
-                    _ => anyhow::bail!("descriptor kind is not a supported buffer view"),
-                }
+                })?)
             } else {
-                anyhow::ensure!(handle != 0, "root buffer descriptor {slot} was not set");
-                resolve_vulkan_buffer_address(handle, 0)?
+                None
             };
-            retained_resources.push(VkResource::retain(resource));
-            let buffer = context.import_host_buffer(
-                pointer.cast(),
-                size,
-                ash::vk::BufferUsageFlags::UNIFORM_BUFFER
-                    | ash::vk::BufferUsageFlags::STORAGE_BUFFER,
-            )?;
-            bindings.push(crate::vulkan::shader::BufferDescriptorBinding {
-                set: descriptor.set,
-                binding: descriptor.binding,
-                buffer: buffer.buffer,
-                offset: 0,
-                range: size,
-            });
-            buffers.push(buffer);
+            match descriptor.kind {
+                Kind::UniformBuffer | Kind::StorageBuffer => {
+                    let (resource, pointer, size) = match view {
+                        Some(crate::descriptor::View::Constant(address, size)) => {
+                            resolve_vulkan_buffer_address(address, u64::from(size))?
+                        }
+                        Some(crate::descriptor::View::Shader(resource, _))
+                        | Some(crate::descriptor::View::Unordered(resource, _, _)) => {
+                            let resource = resource as This;
+                            let (pointer, size) = crate::resource::buffer_bytes(resource)
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!("descriptor is not a buffer view")
+                                })?;
+                            (resource, pointer, size)
+                        }
+                        Some(_) => {
+                            anyhow::bail!("descriptor kind is not a supported buffer view")
+                        }
+                        None => {
+                            anyhow::ensure!(
+                                handle != 0,
+                                "root buffer descriptor {slot} was not set"
+                            );
+                            resolve_vulkan_buffer_address(handle, 0)?
+                        }
+                    };
+                    retained_resources.push(VkResource::retain(resource));
+                    let buffer = context.import_host_buffer(
+                        pointer.cast(),
+                        size,
+                        ash::vk::BufferUsageFlags::UNIFORM_BUFFER
+                            | ash::vk::BufferUsageFlags::STORAGE_BUFFER,
+                    )?;
+                    descriptor_values.push(DescriptorValue::Buffer(
+                        ash::vk::DescriptorBufferInfo::default()
+                            .buffer(buffer.buffer)
+                            .offset(0)
+                            .range(size),
+                    ));
+                    buffers.push(buffer);
+                }
+                Kind::StorageImage2d => {
+                    let resource = match view {
+                        Some(crate::descriptor::View::Shader(resource, _))
+                        | Some(crate::descriptor::View::Unordered(resource, _, _)) => {
+                            resource as This
+                        }
+                        _ => anyhow::bail!(
+                            "storage-image descriptor does not reference a texture resource"
+                        ),
+                    };
+                    retained_resources.push(VkResource::retain(resource));
+                    let image_info =
+                        crate::resource::with_vulkan_image(resource, |image, context| {
+                            image.prepare_storage(context)?;
+                            Ok(ash::vk::DescriptorImageInfo::default()
+                                .image_view(image.view)
+                                .image_layout(image.layout))
+                        })?
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("storage-image descriptor has no Vulkan image")
+                        })?;
+                    descriptor_values.push(DescriptorValue::Image(image_info));
+                }
+                _ => anyhow::bail!("compute shader uses an unsupported descriptor type"),
+            }
         }
-        context.dispatch_compute_sync_with_buffer_descriptors(
+        context.dispatch_compute_sync_with_descriptor_values(
             &shader.words,
             &shader.descriptors,
-            &bindings,
+            &descriptor_values,
             groups,
             &push_constants,
         )

@@ -322,6 +322,35 @@ pub(crate) fn target_format(format: u32) -> u32 {
     format
 }
 
+pub(crate) fn vulkan_image_format(format: u32) -> Option<ash::vk::Format> {
+    Some(match format {
+        28 => ash::vk::Format::R8G8B8A8_UNORM,
+        29 => ash::vk::Format::R8G8B8A8_SRGB,
+        87 => ash::vk::Format::B8G8R8A8_UNORM,
+        91 => ash::vk::Format::B8G8R8A8_SRGB,
+        10 => ash::vk::Format::R16G16B16A16_SFLOAT,
+        20 => ash::vk::Format::D32_SFLOAT_S8_UINT,
+        40 => ash::vk::Format::D32_SFLOAT,
+        45 => ash::vk::Format::D24_UNORM_S8_UINT,
+        55 => ash::vk::Format::D16_UNORM,
+        71 => ash::vk::Format::BC1_RGBA_UNORM_BLOCK,
+        72 => ash::vk::Format::BC1_RGBA_SRGB_BLOCK,
+        74 => ash::vk::Format::BC2_UNORM_BLOCK,
+        75 => ash::vk::Format::BC2_SRGB_BLOCK,
+        77 => ash::vk::Format::BC3_UNORM_BLOCK,
+        78 => ash::vk::Format::BC3_SRGB_BLOCK,
+        80 => ash::vk::Format::BC4_UNORM_BLOCK,
+        81 => ash::vk::Format::BC4_SNORM_BLOCK,
+        83 => ash::vk::Format::BC5_UNORM_BLOCK,
+        84 => ash::vk::Format::BC5_SNORM_BLOCK,
+        95 => ash::vk::Format::BC6H_UFLOAT_BLOCK,
+        96 => ash::vk::Format::BC6H_SFLOAT_BLOCK,
+        98 => ash::vk::Format::BC7_UNORM_BLOCK,
+        99 => ash::vk::Format::BC7_SRGB_BLOCK,
+        _ => return None,
+    })
+}
+
 /// Whether the host copy of the title texture `this` is in a stand-in
 /// format ([`target_format`]): its texels are not laid out as the title's.
 #[cfg(windows)]
@@ -2924,16 +2953,9 @@ pub(crate) fn with_vulkan_image<R>(
         "Vulkan render-target width exceeds u32"
     );
     let width = resource.desc.width as u32;
-    let format = match target_format(pc_format(resource.desc.format)) {
-        28 => ash::vk::Format::R8G8B8A8_UNORM,
-        87 => ash::vk::Format::B8G8R8A8_UNORM,
-        10 => ash::vk::Format::R16G16B16A16_SFLOAT,
-        20 => ash::vk::Format::D32_SFLOAT_S8_UINT,
-        40 => ash::vk::Format::D32_SFLOAT,
-        45 => ash::vk::Format::D24_UNORM_S8_UINT,
-        55 => ash::vk::Format::D16_UNORM,
-        format => anyhow::bail!("unsupported Vulkan render-target format {format}"),
-    };
+    let dxgi_format = target_format(pc_format(resource.desc.format));
+    let format = vulkan_image_format(dxgi_format)
+        .ok_or_else(|| anyhow::anyhow!("unsupported Vulkan render-target format {dxgi_format}"))?;
     let context = crate::vulkan::context()?;
     let mut image = resource
         .vulkan_image
@@ -2965,6 +2987,32 @@ pub(crate) fn readback_vulkan_texture(this: This) -> anyhow::Result<Option<Vec<u
     };
     let context = crate::vulkan::context()?;
     image.readback_rgba(context).map(Some)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn present_vulkan_texture(this: This) -> anyhow::Result<bool> {
+    if this.is_null() {
+        return Ok(false);
+    }
+    let resource = resource(this);
+    let mut image = resource
+        .vulkan_image
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let Some(image) = image.as_mut() else {
+        return Ok(false);
+    };
+    let result = crate::vulkan::present::present_vulkan_image(
+        image.image,
+        image.layout,
+        image.format,
+        image.width,
+        image.height,
+    );
+    if result != crate::vulkan::present::DirectPresentResult::NotCopied {
+        image.layout = ash::vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+    }
+    Ok(result == crate::vulkan::present::DirectPresentResult::Presented)
 }
 
 /// A buffer's host memory and size; `None` for textures.
@@ -3722,6 +3770,33 @@ mod tests {
         // Boundaries: 59 belongs to the preceding family, 66 is unmapped.
         assert_eq!(family(59), 53);
         assert_eq!(family(66), 66);
+    }
+
+    #[test]
+    fn maps_dxgi_bc_formats_to_vulkan_blocks() {
+        let mappings = [
+            (71, ash::vk::Format::BC1_RGBA_UNORM_BLOCK),
+            (72, ash::vk::Format::BC1_RGBA_SRGB_BLOCK),
+            (74, ash::vk::Format::BC2_UNORM_BLOCK),
+            (75, ash::vk::Format::BC2_SRGB_BLOCK),
+            (77, ash::vk::Format::BC3_UNORM_BLOCK),
+            (78, ash::vk::Format::BC3_SRGB_BLOCK),
+            (80, ash::vk::Format::BC4_UNORM_BLOCK),
+            (81, ash::vk::Format::BC4_SNORM_BLOCK),
+            (83, ash::vk::Format::BC5_UNORM_BLOCK),
+            (84, ash::vk::Format::BC5_SNORM_BLOCK),
+            (95, ash::vk::Format::BC6H_UFLOAT_BLOCK),
+            (96, ash::vk::Format::BC6H_SFLOAT_BLOCK),
+            (98, ash::vk::Format::BC7_UNORM_BLOCK),
+            (99, ash::vk::Format::BC7_SRGB_BLOCK),
+        ];
+        for (dxgi, vulkan) in mappings {
+            assert_eq!(
+                vulkan_image_format(dxgi),
+                Some(vulkan),
+                "DXGI format {dxgi}"
+            );
+        }
     }
 
     type Release = extern "win64" fn(This) -> u32;

@@ -21,6 +21,8 @@ pub(crate) struct VulkanContext {
     pub(crate) device_name: String,
     pub(crate) has_external_host_memory: bool,
     pub(crate) has_sampler_anisotropy: bool,
+    pub(crate) has_storage_image_write_without_format: bool,
+    pub(crate) has_storage_image_read_without_format: bool,
 }
 
 impl VulkanContext {
@@ -86,6 +88,10 @@ impl VulkanContext {
             unsafe { instance.get_physical_device_memory_properties(physical_device) };
         let supported_features = unsafe { instance.get_physical_device_features(physical_device) };
         let has_sampler_anisotropy = supported_features.sampler_anisotropy == vk::TRUE;
+        let has_storage_image_write_without_format =
+            supported_features.shader_storage_image_write_without_format == vk::TRUE;
+        let has_storage_image_read_without_format =
+            supported_features.shader_storage_image_read_without_format == vk::TRUE;
         let exts = unsafe { instance.enumerate_device_extension_properties(physical_device) }
             .unwrap_or_default();
         let has_external_host_memory = exts.iter().any(|ext| {
@@ -115,8 +121,10 @@ impl VulkanContext {
         let mut features13 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
             .synchronization2(true);
-        let features =
-            vk::PhysicalDeviceFeatures::default().sampler_anisotropy(has_sampler_anisotropy);
+        let features = vk::PhysicalDeviceFeatures::default()
+            .sampler_anisotropy(has_sampler_anisotropy)
+            .shader_storage_image_write_without_format(has_storage_image_write_without_format)
+            .shader_storage_image_read_without_format(has_storage_image_read_without_format);
         let dev_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_infos)
             .enabled_extension_names(&enabled_exts)
@@ -146,6 +154,8 @@ impl VulkanContext {
             device_name,
             has_external_host_memory,
             has_sampler_anisotropy,
+            has_storage_image_write_without_format,
+            has_storage_image_read_without_format,
         })
     }
 }

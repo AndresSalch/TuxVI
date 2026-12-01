@@ -1034,7 +1034,15 @@ extern "win64" fn present(
         && !plane.resources.is_null()
     {
         let res = unsafe { *plane.resources };
-        if let Some((ptr, desc)) = crate::resource::texture_memory(res)
+        let directly_presented = match crate::resource::present_vulkan_texture(res) {
+            Ok(presented) => presented,
+            Err(error) => {
+                tracing::error!(%error, "direct Vulkan swapchain presentation failed");
+                false
+            }
+        };
+        if !directly_presented
+            && let Some((ptr, desc)) = crate::resource::texture_memory(res)
             && desc.width > 0
             && desc.height > 0
         {

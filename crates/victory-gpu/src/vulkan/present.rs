@@ -108,8 +108,25 @@ struct PresentFrame {
     height: u32,
     rgba: Vec<u8>,
 }
+enum PresentRequest {
+    Rgba(PresentFrame),
+    VulkanImage {
+        image: vk::Image,
+        layout: vk::ImageLayout,
+        format: vk::Format,
+        width: u32,
+        height: u32,
+        response: SyncSender<DirectPresentResult>,
+    },
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirectPresentResult {
+    NotCopied,
+    Presented,
+    CopiedButNotPresented,
+}
 struct PresenterApp {
-    rx: Option<std::sync::mpsc::Receiver<PresentFrame>>,
+    rx: Option<std::sync::mpsc::Receiver<PresentRequest>>,
     demo_mode: bool,
     start: Instant,
     pos_x: f32,
@@ -125,7 +142,7 @@ struct PresenterApp {
     needs_resize: bool,
 }
 impl PresenterApp {
-    fn new(rx: Option<std::sync::mpsc::Receiver<PresentFrame>>, demo_mode: bool) -> Self {
+    fn new(rx: Option<std::sync::mpsc::Receiver<PresentRequest>>, demo_mode: bool) -> Self {
         Self {
             rx,
             demo_mode,
@@ -263,6 +280,259 @@ impl PresenterApp {
             self.rebuild_swapchain(win.inner_size());
         }
     }
+    fn acquire_swapchain_image(
+        &mut self,
+        context: &super::VulkanContext,
+        loader: &ash::khr::swapchain::Device,
+    ) -> Option<u32> {
+        let fence_info = vk::FenceCreateInfo::default();
+        let fence = match unsafe { context.device.create_fence(&fence_info, None) } {
+            Ok(fence) => fence,
+            Err(error) => {
+                tracing::error!(%error, "creating swapchain acquisition fence failed");
+                return None;
+            }
+        };
+        let acquired = unsafe {
+            loader.acquire_next_image(self.swapchain, u64::MAX, vk::Semaphore::null(), fence)
+        };
+        let image = match acquired {
+            Ok((index, suboptimal)) => {
+                let waited = unsafe { context.device.wait_for_fences(&[fence], true, u64::MAX) };
+                match waited {
+                    Ok(()) => {
+                        self.needs_resize |= suboptimal;
+                        Some(index)
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "waiting for swapchain acquisition failed");
+                        None
+                    }
+                }
+            }
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                self.needs_resize = true;
+                None
+            }
+            Err(error) => {
+                tracing::error!(%error, "acquiring swapchain image failed");
+                None
+            }
+        };
+        unsafe { context.device.destroy_fence(fence, None) };
+        image
+    }
+
+    fn blit_vulkan_image(
+        &mut self,
+        image: vk::Image,
+        old_layout: vk::ImageLayout,
+        format: vk::Format,
+        width: u32,
+        height: u32,
+    ) -> DirectPresentResult {
+        if self.needs_resize {
+            if let Some(window) = &self.window {
+                self.rebuild_swapchain(window.inner_size());
+            }
+        }
+        if self.swapchain == vk::SwapchainKHR::null()
+            || self.images.is_empty()
+            || old_layout == vk::ImageLayout::UNDEFINED
+            || width == 0
+            || height == 0
+        {
+            return DirectPresentResult::NotCopied;
+        }
+        let Ok(context) = super::context() else {
+            return DirectPresentResult::NotCopied;
+        };
+        if width > i32::MAX as u32
+            || height > i32::MAX as u32
+            || self.extent.width > i32::MAX as u32
+            || self.extent.height > i32::MAX as u32
+        {
+            return DirectPresentResult::NotCopied;
+        }
+        let format_properties = unsafe {
+            context
+                .instance
+                .get_physical_device_format_properties(context.physical_device, format)
+        };
+        let swapchain_properties = unsafe {
+            context.instance.get_physical_device_format_properties(
+                context.physical_device,
+                self.swapchain_format,
+            )
+        };
+        let same_extent = width == self.extent.width && height == self.extent.height;
+        let same_format = format == self.swapchain_format;
+        let copy = same_extent && same_format;
+        if !copy
+            && (!format_properties
+                .optimal_tiling_features
+                .contains(vk::FormatFeatureFlags::BLIT_SRC)
+                || !swapchain_properties
+                    .optimal_tiling_features
+                    .contains(vk::FormatFeatureFlags::BLIT_DST))
+        {
+            return DirectPresentResult::NotCopied;
+        }
+        let loader = ash::khr::swapchain::Device::new(&context.instance, &context.device);
+        let Some(index) = self.acquire_swapchain_image(context, &loader) else {
+            return DirectPresentResult::NotCopied;
+        };
+        let dst = self.images[index as usize];
+        let source_range = vk::ImageSubresourceRange::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR)
+            .level_count(1)
+            .layer_count(1);
+        let destination_range = source_range;
+        let recorded = context.run_one_shot(|device, command| {
+            let source_barrier = vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                .old_layout(old_layout)
+                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(source_range);
+            let destination_barrier = vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+                .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(dst)
+                .subresource_range(destination_range);
+            let barriers = [source_barrier, destination_barrier];
+            unsafe {
+                device.cmd_pipeline_barrier2(
+                    command,
+                    &vk::DependencyInfo::default().image_memory_barriers(&barriers),
+                )
+            };
+            if copy {
+                let region = vk::ImageCopy::default()
+                    .src_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .dst_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .extent(vk::Extent3D {
+                        width,
+                        height,
+                        depth: 1,
+                    });
+                unsafe {
+                    device.cmd_copy_image(
+                        command,
+                        image,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        dst,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &[region],
+                    )
+                };
+            } else {
+                let region = vk::ImageBlit::default()
+                    .src_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .src_offsets([
+                        vk::Offset3D { x: 0, y: 0, z: 0 },
+                        vk::Offset3D {
+                            x: width as i32,
+                            y: height as i32,
+                            z: 1,
+                        },
+                    ])
+                    .dst_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .dst_offsets([
+                        vk::Offset3D { x: 0, y: 0, z: 0 },
+                        vk::Offset3D {
+                            x: self.extent.width as i32,
+                            y: self.extent.height as i32,
+                            z: 1,
+                        },
+                    ]);
+                unsafe {
+                    device.cmd_blit_image(
+                        command,
+                        image,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        dst,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &[region],
+                        vk::Filter::NEAREST,
+                    )
+                };
+            }
+            let to_present = vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::BOTTOM_OF_PIPE)
+                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(dst)
+                .subresource_range(destination_range);
+            unsafe {
+                device.cmd_pipeline_barrier2(
+                    command,
+                    &vk::DependencyInfo::default()
+                        .image_memory_barriers(std::slice::from_ref(&to_present)),
+                )
+            };
+        });
+        if let Err(error) = recorded {
+            tracing::error!(%error, "copying Vulkan render target to swapchain failed");
+            self.needs_resize = true;
+            return DirectPresentResult::NotCopied;
+        }
+        let swapchains = [self.swapchain];
+        let indices = [index];
+        let present_info = vk::PresentInfoKHR::default()
+            .swapchains(&swapchains)
+            .image_indices(&indices);
+        match unsafe { loader.queue_present(context.graphics_queue, &present_info) } {
+            Ok(true) => {
+                self.needs_resize = true;
+                DirectPresentResult::Presented
+            }
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                self.needs_resize = true;
+                DirectPresentResult::CopiedButNotPresented
+            }
+            Ok(false) => DirectPresentResult::Presented,
+            Err(error) => {
+                tracing::error!(%error, "presenting Vulkan render target failed");
+                DirectPresentResult::CopiedButNotPresented
+            }
+        }
+    }
+
     fn blit_frame(&mut self, frame: &PresentFrame) {
         if self.needs_resize {
             if let Some(w) = &self.window {
@@ -275,24 +545,9 @@ impl PresenterApp {
         }
         let Ok(vk) = super::context() else { return };
         let sc_loader = ash::khr::swapchain::Device::new(&vk.instance, &vk.device);
-        let (idx, suboptimal) = match unsafe {
-            sc_loader.acquire_next_image(
-                self.swapchain,
-                u64::MAX,
-                vk::Semaphore::null(),
-                vk::Fence::null(),
-            )
-        } {
-            Ok(v) => v,
-            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                self.needs_resize = true;
-                return;
-            }
-            Err(_) => return,
+        let Some(idx) = self.acquire_swapchain_image(vk, &sc_loader) else {
+            return;
         };
-        if suboptimal {
-            self.needs_resize = true;
-        }
         let dst_img = self.images[idx as usize];
         let mut converted;
         let upload_bytes: &[u8] = if matches!(
@@ -398,29 +653,18 @@ impl PresenterApp {
         if self.swapchain == vk::SwapchainKHR::null() || self.image_views.is_empty() {
             return;
         }
-        let Some(pipe) = &self.demo_pipeline else {
+        let Some((pipe, layout)) = self
+            .demo_pipeline
+            .as_ref()
+            .map(|pipeline| (pipeline.pipeline, pipeline.layout))
+        else {
             return;
         };
         let Ok(vk) = super::context() else { return };
         let sc_loader = ash::khr::swapchain::Device::new(&vk.instance, &vk.device);
-        let (idx, suboptimal) = match unsafe {
-            sc_loader.acquire_next_image(
-                self.swapchain,
-                u64::MAX,
-                vk::Semaphore::null(),
-                vk::Fence::null(),
-            )
-        } {
-            Ok(v) => v,
-            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                self.needs_resize = true;
-                return;
-            }
-            Err(_) => return,
+        let Some(idx) = self.acquire_swapchain_image(vk, &sc_loader) else {
+            return;
         };
-        if suboptimal {
-            self.needs_resize = true;
-        }
         if KEY_DOWN[b'A' as usize].load(Ordering::Relaxed) || KEY_DOWN[0x25].load(Ordering::Relaxed)
         {
             self.pos_x = (self.pos_x - 0.02).max(-0.7);
@@ -497,10 +741,10 @@ impl PresenterApp {
                 dev.cmd_begin_rendering(cmd, &rend);
                 dev.cmd_set_viewport(cmd, 0, &vp);
                 dev.cmd_set_scissor(cmd, 0, &sc);
-                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipe.pipeline);
+                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipe);
                 dev.cmd_push_constants(
                     cmd,
-                    pipe.layout,
+                    layout,
                     vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                     0,
                     pc_bytes,
@@ -631,8 +875,21 @@ impl ApplicationHandler for PresenterApp {
     }
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
         if let Some(rx) = self.rx.take() {
-            while let Ok(f) = rx.try_recv() {
-                self.blit_frame(&f);
+            while let Ok(request) = rx.try_recv() {
+                match request {
+                    PresentRequest::Rgba(frame) => self.blit_frame(&frame),
+                    PresentRequest::VulkanImage {
+                        image,
+                        layout,
+                        format,
+                        width,
+                        height,
+                        response,
+                    } => {
+                        let _ = response
+                            .send(self.blit_vulkan_image(image, layout, format, width, height));
+                    }
+                }
             }
             self.rx = Some(rx);
         } else if self.demo_mode {
@@ -643,10 +900,11 @@ impl ApplicationHandler for PresenterApp {
         }
     }
 }
-static PRESENTER: OnceLock<SyncSender<PresentFrame>> = OnceLock::new();
-pub(crate) fn present_rgba(width: u32, height: u32, rgba: &[u8]) {
-    let tx = PRESENTER.get_or_init(|| {
-        let (tx, rx) = sync_channel::<PresentFrame>(2);
+static PRESENTER: OnceLock<SyncSender<PresentRequest>> = OnceLock::new();
+
+fn presenter_sender() -> &'static SyncSender<PresentRequest> {
+    PRESENTER.get_or_init(|| {
+        let (tx, rx) = sync_channel::<PresentRequest>(2);
         std::thread::Builder::new()
             .name("victory-present".into())
             .spawn(move || {
@@ -660,12 +918,39 @@ pub(crate) fn present_rgba(width: u32, height: u32, rgba: &[u8]) {
             })
             .expect("spawning victory-present thread");
         tx
-    });
-    let _ = tx.try_send(PresentFrame {
+    })
+}
+
+pub(crate) fn present_rgba(width: u32, height: u32, rgba: &[u8]) {
+    let _ = presenter_sender().try_send(PresentRequest::Rgba(PresentFrame {
         width,
         height,
         rgba: rgba.to_vec(),
-    });
+    }));
+}
+
+pub(crate) fn present_vulkan_image(
+    image: vk::Image,
+    layout: vk::ImageLayout,
+    format: vk::Format,
+    width: u32,
+    height: u32,
+) -> DirectPresentResult {
+    let (response, result) = sync_channel(0);
+    if presenter_sender()
+        .send(PresentRequest::VulkanImage {
+            image,
+            layout,
+            format,
+            width,
+            height,
+            response,
+        })
+        .is_err()
+    {
+        return DirectPresentResult::NotCopied;
+    }
+    result.recv().unwrap_or(DirectPresentResult::NotCopied)
 }
 pub fn run_window_test() -> Result<()> {
     let _ = super::context()?;

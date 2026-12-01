@@ -33,6 +33,9 @@ pub enum SpirvDescriptorKind {
     UniformBuffer,
     StorageBuffer,
     SampledImage2d,
+    SampledImage3d,
+    SampledImageCube,
+    SampledImage2dArray,
     StorageImage2d,
     Sampler,
 }
@@ -146,11 +149,16 @@ fn descriptor_bindings(
                 SpirvDescriptorKind::StorageImage2d
             }
             (Fields::Image { dim: 1, .. }, Role::Resource) => SpirvDescriptorKind::SampledImage2d,
-            (Fields::Image { dim: 1, .. }, Role::Sampler) => SpirvDescriptorKind::Sampler,
-            (Fields::Image { .. }, _) => {
+            (Fields::Image { dim: 2, .. }, Role::Resource) => SpirvDescriptorKind::SampledImage3d,
+            (Fields::Image { dim: 3, .. }, Role::Resource) => SpirvDescriptorKind::SampledImageCube,
+            (Fields::Image { dim: 5, .. }, Role::Resource) => {
+                SpirvDescriptorKind::SampledImage2dArray
+            }
+            (Fields::Image { .. }, Role::Sampler) => SpirvDescriptorKind::Sampler,
+            (Fields::Image { .. }, Role::Resource) => {
                 return Err(ShaderError::Unsupported {
                     offset: inst.machine.offset,
-                    what: "image dimensions other than 2D in Vulkan SPIR-V",
+                    what: "an unsupported Vulkan image dimension or store",
                 });
             }
             (Fields::Buffer { .. } | Fields::Smem { .. }, Role::Resource) => {
@@ -222,11 +230,11 @@ struct SpirvBuilder {
     consts: HashMap<u32, u32>,
     vals: HashMap<Value, u32>,
     descriptor_vars: HashMap<(Site, Role), u32>,
-    ty_sampled_image: Option<u32>,
-    ty_image2d: Option<u32>,
-    ty_storage_image2d: Option<u32>,
+    image_types: HashMap<SpirvDescriptorKind, u32>,
+    sampled_image_types: HashMap<SpirvDescriptorKind, u32>,
+    descriptor_kinds: HashMap<(Site, Role), SpirvDescriptorKind>,
     ty_sampler: Option<u32>,
-    ty_v2f32: Option<u32>,
+    vector_types: HashMap<(u32, u32), u32>,
     ty_i32: Option<u32>,
     ty_v2i32: Option<u32>,
     ty_storage_block: Option<u32>,
@@ -263,11 +271,11 @@ impl SpirvBuilder {
             consts: HashMap::new(),
             vals: HashMap::new(),
             descriptor_vars: HashMap::new(),
-            ty_sampled_image: None,
-            ty_image2d: None,
-            ty_storage_image2d: None,
+            image_types: HashMap::new(),
+            sampled_image_types: HashMap::new(),
+            descriptor_kinds: HashMap::new(),
             ty_sampler: None,
-            ty_v2f32: None,
+            vector_types: HashMap::new(),
             ty_i32: None,
             ty_v2i32: None,
             ty_storage_block: None,
@@ -353,6 +361,63 @@ impl SpirvBuilder {
         Self::op(&mut self.header, 71, &[variable, 33, binding]);
     }
 
+    fn image_type_info(kind: SpirvDescriptorKind) -> Option<(u32, u32, u32)> {
+        Some(match kind {
+            SpirvDescriptorKind::SampledImage2d => (1, 0, 1),
+            SpirvDescriptorKind::SampledImage3d => (2, 0, 1),
+            SpirvDescriptorKind::SampledImageCube => (3, 0, 1),
+            SpirvDescriptorKind::SampledImage2dArray => (1, 1, 1),
+            SpirvDescriptorKind::StorageImage2d => (1, 0, 2),
+            _ => return None,
+        })
+    }
+
+    fn declare_image_type(&mut self, kind: SpirvDescriptorKind) -> u32 {
+        if let Some(&ty) = self.image_types.get(&kind) {
+            return ty;
+        }
+        let (dim, arrayed, sampled) =
+            Self::image_type_info(kind).expect("image descriptor kind has image dimensions");
+        let ty = self.id();
+        Self::op(
+            &mut self.decls,
+            25,
+            &[ty, self.ty_f32, dim, 0, arrayed, 0, sampled, 0],
+        );
+        self.image_types.insert(kind, ty);
+        ty
+    }
+
+    fn int32_type(&mut self) -> u32 {
+        if let Some(ty) = self.ty_i32 {
+            return ty;
+        }
+        let ty = self.id();
+        Self::op(&mut self.decls, 21, &[ty, 32, 1]);
+        self.ty_i32 = Some(ty);
+        ty
+    }
+
+    fn declare_sampled_image_type(&mut self, kind: SpirvDescriptorKind, image: u32) -> u32 {
+        if let Some(&ty) = self.sampled_image_types.get(&kind) {
+            return ty;
+        }
+        let ty = self.id();
+        Self::op(&mut self.decls, 27, &[ty, image]);
+        self.sampled_image_types.insert(kind, ty);
+        ty
+    }
+
+    fn vector_type(&mut self, component: u32, count: u32) -> u32 {
+        if let Some(&ty) = self.vector_types.get(&(component, count)) {
+            return ty;
+        }
+        let ty = self.id();
+        Self::op(&mut self.decls, 23, &[ty, component, count]);
+        self.vector_types.insert((component, count), ty);
+        ty
+    }
+
     fn declare_resources(&mut self, descriptors: &[SpirvDescriptor]) {
         let mut ty_v4u32 = None;
         let mut declared = Vec::<(u32, u32, SpirvDescriptorKind, u32)>::new();
@@ -362,6 +427,8 @@ impl SpirvBuilder {
             }) {
                 self.descriptor_vars
                     .insert((descriptor.site, descriptor.role), *variable);
+                self.descriptor_kinds
+                    .insert((descriptor.site, descriptor.role), descriptor.kind);
                 continue;
             }
             match descriptor.kind {
@@ -429,47 +496,24 @@ impl SpirvBuilder {
                     self.descriptor_vars
                         .insert((descriptor.site, descriptor.role), variable);
                 }
-                SpirvDescriptorKind::SampledImage2d | SpirvDescriptorKind::StorageImage2d => {
-                    let image = if descriptor.kind == SpirvDescriptorKind::SampledImage2d {
-                        if let Some(image) = self.ty_image2d {
-                            image
-                        } else {
-                            let image = self.id();
-                            Self::op(&mut self.decls, 25, &[image, self.ty_f32, 1, 0, 0, 0, 1, 0]);
-                            self.ty_image2d = Some(image);
-                            image
-                        }
-                    } else {
-                        if let Some(image) = self.ty_storage_image2d {
-                            image
-                        } else {
-                            let image = self.id();
-                            Self::op(&mut self.decls, 25, &[image, self.ty_f32, 1, 0, 0, 0, 2, 0]);
-                            self.ty_storage_image2d = Some(image);
-                            image
-                        }
-                    };
+                SpirvDescriptorKind::SampledImage2d
+                | SpirvDescriptorKind::SampledImage3d
+                | SpirvDescriptorKind::SampledImageCube
+                | SpirvDescriptorKind::SampledImage2dArray
+                | SpirvDescriptorKind::StorageImage2d => {
+                    let image = self.declare_image_type(descriptor.kind);
                     let pointer = self.id();
                     Self::op(&mut self.decls, 32, &[pointer, 0, image]);
                     let variable = self.id();
                     Self::op(&mut self.decls, 59, &[pointer, variable, 0]);
                     self.decorate_binding(variable, descriptor.set, descriptor.binding);
-                    if descriptor.kind == SpirvDescriptorKind::SampledImage2d {
+                    if descriptor.kind != SpirvDescriptorKind::StorageImage2d {
                         if self.ty_sampler.is_none() {
                             let sampler = self.id();
                             Self::op(&mut self.decls, 26, &[sampler]);
                             self.ty_sampler = Some(sampler);
                         }
-                        if self.ty_sampled_image.is_none() {
-                            let sampled_image = self.id();
-                            Self::op(&mut self.decls, 27, &[sampled_image, image]);
-                            self.ty_sampled_image = Some(sampled_image);
-                        }
-                        if self.ty_v2f32.is_none() {
-                            let vector = self.id();
-                            Self::op(&mut self.decls, 23, &[vector, self.ty_f32, 2]);
-                            self.ty_v2f32 = Some(vector);
-                        }
+                        self.declare_sampled_image_type(descriptor.kind, image);
                     }
                     declared.push((
                         descriptor.set,
@@ -479,6 +523,8 @@ impl SpirvBuilder {
                     ));
                     self.descriptor_vars
                         .insert((descriptor.site, descriptor.role), variable);
+                    self.descriptor_kinds
+                        .insert((descriptor.site, descriptor.role), descriptor.kind);
                 }
                 SpirvDescriptorKind::Sampler => {
                     let sampler = if let Some(sampler) = self.ty_sampler {
@@ -502,6 +548,8 @@ impl SpirvBuilder {
                     ));
                     self.descriptor_vars
                         .insert((descriptor.site, descriptor.role), variable);
+                    self.descriptor_kinds
+                        .insert((descriptor.site, descriptor.role), descriptor.kind);
                 }
             }
         }
@@ -573,53 +621,67 @@ impl SpirvBuilder {
         let Fields::Image { addr, .. } = &inst.fields else {
             unreachable!("image sample has image instruction fields");
         };
-        let Some(Operand::Vector { reg, dwords }) = addr.first() else {
-            return Err(ShaderError::Unsupported {
+        let kind = self
+            .descriptor_kinds
+            .get(&(site, Role::Resource))
+            .copied()
+            .ok_or(ShaderError::Unsupported {
                 offset: inst.machine.offset,
-                what: "an image sample without vector texture coordinates",
-            });
+                what: "an image sample without a declared image type",
+            })?;
+        let coordinate_count = match kind {
+            SpirvDescriptorKind::SampledImage2d => 2,
+            SpirvDescriptorKind::SampledImage3d
+            | SpirvDescriptorKind::SampledImageCube
+            | SpirvDescriptorKind::SampledImage2dArray => 3,
+            _ => {
+                return Err(ShaderError::Unsupported {
+                    offset: inst.machine.offset,
+                    what: "sampling from a non-sampled image descriptor",
+                });
+            }
         };
-        if *dwords < 2 {
+        let mut address_registers = Vec::new();
+        for operand in addr {
+            if let Operand::Vector { reg, dwords } = *operand {
+                address_registers.extend((0..dwords).map(|lane| reg + lane));
+            }
+        }
+        let explicit_lod = inst.name() == "image_sample_lz" || inst.name() == "image_sample_l";
+        if address_registers.len() < coordinate_count
+            || inst.name() == "image_sample_l" && address_registers.len() <= coordinate_count
+        {
             return Err(ShaderError::Unsupported {
                 offset: inst.machine.offset,
-                what: "2D image sampling requires two coordinate dwords",
+                what: "an image sample without all texture coordinates or its explicit LOD",
             });
         }
-        let coordinate_x = self
-            .vals
-            .get(&inst.read(Reg::V(*reg)).ok_or(ShaderError::Unsupported {
-                offset: inst.machine.offset,
-                what: "an unavailable texture-coordinate value",
-            })?)
-            .copied()
-            .unwrap_or_else(|| self.const_u32(0));
-        let coordinate_y = self
-            .vals
-            .get(
-                &inst
-                    .read(Reg::V(*reg + 1))
-                    .ok_or(ShaderError::Unsupported {
-                        offset: inst.machine.offset,
-                        what: "an unavailable texture-coordinate value",
-                    })?,
-            )
-            .copied()
-            .unwrap_or_else(|| self.const_u32(0));
-        let coordinate_x = self.as_f32(coordinate_x);
-        let coordinate_y = self.as_f32(coordinate_y);
-        let coordinates = self.id();
+        let mut coordinates = Vec::with_capacity(coordinate_count as usize);
+        for &register in &address_registers[..coordinate_count as usize] {
+            let value = inst
+                .read(Reg::V(register))
+                .and_then(|value| self.vals.get(&value).copied())
+                .ok_or(ShaderError::Unsupported {
+                    offset: inst.machine.offset,
+                    what: "an unavailable texture-coordinate value",
+                })?;
+            coordinates.push(self.as_f32(value));
+        }
+        let coordinate_type = self.vector_type(self.ty_f32, coordinate_count as u32);
+        let coordinate_value = self.id();
         Self::op(
             &mut self.body,
             80,
-            &[
-                self.ty_v2f32.expect("2D coordinates declared"),
-                coordinates,
-                coordinate_x,
-                coordinate_y,
-            ],
+            &std::iter::once(coordinate_type)
+                .chain(std::iter::once(coordinate_value))
+                .chain(coordinates)
+                .collect::<Vec<_>>(),
         );
         let image = self.id();
-        let image_type = self.ty_image2d.expect("sampled image type declared");
+        let image_type = *self
+            .image_types
+            .get(&kind)
+            .expect("sampled image type declared");
         Self::op(&mut self.body, 61, &[image_type, image, image_variable]);
         let sampler = self.id();
         let sampler_type = self.ty_sampler.expect("sampler type declared");
@@ -629,25 +691,40 @@ impl SpirvBuilder {
             &[sampler_type, sampler, sampler_variable],
         );
         let sampled_image = self.id();
-        let sampled_image_type = self.ty_sampled_image.expect("sampled image type declared");
+        let sampled_image_type = *self
+            .sampled_image_types
+            .get(&kind)
+            .expect("sampled image type declared");
         Self::op(
             &mut self.body,
             86,
             &[sampled_image_type, sampled_image, image, sampler],
         );
         let result = self.id();
-        if inst.name() == "image_sample_lz" {
-            let lod = self.const_f32(0.0);
+        if explicit_lod {
+            let lod = if inst.name() == "image_sample_lz" {
+                self.const_f32(0.0)
+            } else {
+                let register = address_registers[coordinate_count as usize];
+                let value = inst
+                    .read(Reg::V(register))
+                    .and_then(|value| self.vals.get(&value).copied())
+                    .ok_or(ShaderError::Unsupported {
+                        offset: inst.machine.offset,
+                        what: "an unavailable explicit image LOD",
+                    })?;
+                self.as_f32(value)
+            };
             Self::op(
                 &mut self.body,
                 88,
-                &[self.ty_v4, result, sampled_image, coordinates, 2, lod],
+                &[self.ty_v4, result, sampled_image, coordinate_value, 2, lod],
             );
         } else if inst.name() == "image_sample" {
             Self::op(
                 &mut self.body,
                 87,
-                &[self.ty_v4, result, sampled_image, coordinates],
+                &[self.ty_v4, result, sampled_image, coordinate_value],
             );
         } else {
             return Err(ShaderError::Unsupported {
@@ -668,6 +745,152 @@ impl SpirvBuilder {
             let bits = self.as_u32(component);
             self.vals.insert(output, bits);
         }
+        Ok(())
+    }
+
+    fn lower_image_store(&mut self, inst: &Inst, site: Site) -> Result<(), ShaderError> {
+        let Some(&image_variable) = self.descriptor_vars.get(&(site, Role::Resource)) else {
+            return Err(ShaderError::Unsupported {
+                offset: inst.machine.offset,
+                what: "an image store without a Vulkan storage-image binding",
+            });
+        };
+        let Fields::Image {
+            data,
+            addr,
+            dmask,
+            dim,
+            ..
+        } = &inst.fields
+        else {
+            unreachable!("image store has image instruction fields");
+        };
+        if *dim != 1 || inst.name() != "image_store" {
+            return Err(ShaderError::Unsupported {
+                offset: inst.machine.offset,
+                what: "image stores other than non-mipmapped 2D image_store",
+            });
+        }
+        let kind = self
+            .descriptor_kinds
+            .get(&(site, Role::Resource))
+            .copied()
+            .ok_or(ShaderError::Unsupported {
+                offset: inst.machine.offset,
+                what: "an image store without a declared image type",
+            })?;
+        if kind != SpirvDescriptorKind::StorageImage2d {
+            return Err(ShaderError::Unsupported {
+                offset: inst.machine.offset,
+                what: "an image store bound to a non-storage image descriptor",
+            });
+        }
+        let mut address_registers = Vec::new();
+        for operand in addr {
+            if let Operand::Vector { reg, dwords } = *operand {
+                address_registers.extend((0..dwords).map(|lane| reg + lane));
+            }
+        }
+        if address_registers.len() < 2 {
+            return Err(ShaderError::Unsupported {
+                offset: inst.machine.offset,
+                what: "a 2D image store without two coordinates",
+            });
+        }
+        let mut coordinates = Vec::with_capacity(2);
+        for &register in &address_registers[..2] {
+            let value = inst
+                .read(Reg::V(register))
+                .and_then(|value| self.vals.get(&value).copied())
+                .ok_or(ShaderError::Unsupported {
+                    offset: inst.machine.offset,
+                    what: "an unavailable image-store coordinate",
+                })?;
+            let coordinate = self.id();
+            let ty_i32 = self.int32_type();
+            Self::op(&mut self.body, 124, &[ty_i32, coordinate, value]);
+            coordinates.push(coordinate);
+        }
+        let ty_i32 = self.int32_type();
+        let coordinate_type = self.vector_type(ty_i32, 2);
+        let coordinate_value = self.id();
+        Self::op(
+            &mut self.body,
+            80,
+            &[
+                coordinate_type,
+                coordinate_value,
+                coordinates[0],
+                coordinates[1],
+            ],
+        );
+
+        let image_type = *self
+            .image_types
+            .get(&kind)
+            .expect("storage image type declared");
+        let image = self.id();
+        Self::op(&mut self.body, 61, &[image_type, image, image_variable]);
+        let data_reg = match *data {
+            Operand::Vector { reg, .. } => reg,
+            _ => {
+                return Err(ShaderError::Unsupported {
+                    offset: inst.machine.offset,
+                    what: "an image store whose data is not in VGPRs",
+                });
+            }
+        };
+        let mask = if *dmask == 0 { 1 } else { *dmask };
+        let mut values = [None; 4];
+        let mut source_index = 0u8;
+        for component in 0..4 {
+            if mask & (1 << component) == 0 {
+                continue;
+            }
+            let register = data_reg + source_index;
+            let value = inst
+                .read(Reg::V(register))
+                .and_then(|value| self.vals.get(&value).copied())
+                .ok_or(ShaderError::Unsupported {
+                    offset: inst.machine.offset,
+                    what: "an unavailable image-store texel component",
+                })?;
+            values[component as usize] = Some(self.as_f32(value));
+            source_index += 1;
+        }
+        if mask != 0xf {
+            let existing = self.id();
+            Self::op(
+                &mut self.body,
+                98,
+                &[self.ty_v4, existing, image, coordinate_value],
+            );
+            for component in 0..4 {
+                if values[component].is_none() {
+                    let value = self.id();
+                    Self::op(
+                        &mut self.body,
+                        81,
+                        &[self.ty_f32, value, existing, component as u32],
+                    );
+                    values[component] = Some(value);
+                }
+            }
+        }
+        let texel = self.id();
+        Self::op(
+            &mut self.body,
+            80,
+            &[
+                self.ty_v4,
+                texel,
+                values[0].expect("all image-store channels are populated"),
+                values[1].expect("all image-store channels are populated"),
+                values[2].expect("all image-store channels are populated"),
+                values[3].expect("all image-store channels are populated"),
+            ],
+        );
+        Self::op(&mut self.body, 99, &[image, coordinate_value, texel]);
         Ok(())
     }
 
@@ -705,20 +928,12 @@ impl SpirvBuilder {
                 .read(Reg::V(*reg + lane))
                 .and_then(|value| self.vals.get(&value).copied())
                 .unwrap_or_else(|| self.const_u32(0));
-            let ty_i32 = match self.ty_i32 {
-                Some(ty) => ty,
-                None => {
-                    let ty = self.id();
-                    Self::op(&mut self.decls, 21, &[ty, 32, 1]);
-                    self.ty_i32 = Some(ty);
-                    ty
-                }
-            };
+            let ty_i32 = self.int32_type();
             let coordinate = self.id();
             Self::op(&mut self.body, 124, &[ty_i32, coordinate, value]);
             coordinates.push(coordinate);
         }
-        let ty_i32 = self.ty_i32.expect("signed integer type declared");
+        let ty_i32 = self.int32_type();
         let ty_v2i32 = match self.ty_v2i32 {
             Some(ty) => ty,
             None => {
@@ -739,7 +954,14 @@ impl SpirvBuilder {
             &mut self.body,
             61,
             &[
-                self.ty_image2d.expect("sampled 2D image type declared"),
+                *self
+                    .image_types
+                    .get(
+                        self.descriptor_kinds
+                            .get(&(site, Role::Resource))
+                            .expect("fetch descriptor dimension declared"),
+                    )
+                    .expect("sampled 2D image type declared"),
                 image,
                 image_variable,
             ],
@@ -905,6 +1127,9 @@ impl SpirvBuilder {
     fn lower_inst(&mut self, inst: &Inst, site: Site) -> Result<(), ShaderError> {
         if inst.name().starts_with("image_sample") {
             return self.lower_image_sample(inst, site);
+        }
+        if inst.name().starts_with("image_store") {
+            return self.lower_image_store(inst, site);
         }
         if inst.name().starts_with("image_load") {
             return self.lower_image_fetch(inst, site);
@@ -1178,19 +1403,38 @@ mod tests {
 
     #[test]
     fn emits_a_valid_explicit_lod_image_sample() {
-        let code = [0xF09C_0F08u32, 0x0043_0C02, 0xBF81_0000]
-            .into_iter()
-            .flat_map(u32::to_le_bytes)
-            .collect::<Vec<_>>();
-        let machine = crate::gfx10::decode(&code).unwrap().remove(0);
-        assert_eq!(machine.name(), Some("image_sample_lz"));
-        let fields = machine.fields(false);
+        let code = Vec::new();
+        let machine =
+            crate::gfx10::Instruction::new(0, crate::gfx10::Encoding::Mimg, 0x024, vec![0, 0]);
+        assert_eq!(machine.name(), Some("image_sample_l"));
+        let fields = Fields::Image {
+            data: Operand::Vector { reg: 12, dwords: 4 },
+            addr: vec![Operand::Vector { reg: 2, dwords: 3 }],
+            rsrc: Operand::Scalar { code: 8, dwords: 8 },
+            sampler: Some(Operand::Scalar {
+                code: 16,
+                dwords: 4,
+            }),
+            dmask: 0xf,
+            dim: 1,
+            unorm: false,
+            r128: false,
+            a16: false,
+            d16: false,
+            tfe: false,
+            lwe: false,
+            cache: Default::default(),
+        };
         let instruction = Inst {
             machine,
             fields,
-            reads: vec![(Reg::V(2), Value(0)), (Reg::V(3), Value(1))],
+            reads: vec![
+                (Reg::V(2), Value(0)),
+                (Reg::V(3), Value(1)),
+                (Reg::V(4), Value(2)),
+            ],
             writes: (0..4)
-                .map(|index| (Reg::V(12 + index), Value(2 + u32::from(index))))
+                .map(|index| (Reg::V(12 + index), Value(3 + u32::from(index))))
                 .collect(),
         };
         let program = Program {
@@ -1203,7 +1447,11 @@ mod tests {
                 insts: vec![instruction],
                 exit: crate::ir::Exit::End,
             }],
-            inputs: vec![(Reg::V(2), Value(0)), (Reg::V(3), Value(1))],
+            inputs: vec![
+                (Reg::V(2), Value(0)),
+                (Reg::V(3), Value(1)),
+                (Reg::V(4), Value(2)),
+            ],
         };
         let address = |param| Address {
             param,
@@ -1251,8 +1499,140 @@ mod tests {
             io: Default::default(),
         };
         let shader = emit_spirv(&native, &program, &Io::default(), &resources).unwrap();
-        assert!(shader.words.windows(1).any(|word| word[0] as u16 == 88));
+        let explicit_lod = shader
+            .words
+            .windows(7)
+            .any(|words| words[0] as u16 == 88 && words[5] == 2);
+        assert!(
+            explicit_lod,
+            "missing OpImageSampleExplicitLod with a Lod operand"
+        );
         validate_if_available(&shader.words);
+    }
+
+    #[test]
+    fn emits_op_image_write_for_uav_stores() {
+        let machine =
+            crate::gfx10::Instruction::new(0, crate::gfx10::Encoding::Mimg, 0x008, vec![0, 0]);
+        assert_eq!(machine.name(), Some("image_store"));
+        let instruction = Inst {
+            machine,
+            fields: Fields::Image {
+                data: Operand::Vector { reg: 4, dwords: 2 },
+                addr: vec![Operand::Vector { reg: 0, dwords: 2 }],
+                rsrc: Operand::Scalar { code: 8, dwords: 8 },
+                sampler: None,
+                dmask: 0x5,
+                dim: 1,
+                unorm: false,
+                r128: false,
+                a16: false,
+                d16: false,
+                tfe: false,
+                lwe: false,
+                cache: Default::default(),
+            },
+            reads: (0..8)
+                .map(|reg| (Reg::V(reg), Value(u32::from(reg))))
+                .collect(),
+            writes: Vec::new(),
+        };
+        let program = Program {
+            wave64: false,
+            vgprs: 8,
+            blocks: vec![crate::ir::Block {
+                offset: 0,
+                preds: Vec::new(),
+                phis: Vec::new(),
+                insts: vec![instruction],
+                exit: crate::ir::Exit::End,
+            }],
+            inputs: (0..8)
+                .map(|reg| (Reg::V(reg), Value(u32::from(reg))))
+                .collect(),
+        };
+        let mut builder = SpirvBuilder::new(HwStage::Cs, (1, 1, 1));
+        let descriptor = SpirvDescriptor {
+            site: (0, 0),
+            role: Role::Resource,
+            static_sampler: false,
+            set: 0,
+            binding: 0,
+            kind: SpirvDescriptorKind::StorageImage2d,
+        };
+        builder.declare_resources(&[descriptor]);
+        builder.lower_program(&program).unwrap();
+        let words = builder.finish();
+        assert!(words.windows(1).any(|word| word[0] as u16 == 99));
+        assert!(words.windows(1).any(|word| word[0] as u16 == 98));
+        validate_if_available(&words);
+    }
+
+    #[test]
+    fn declares_3d_cube_and_2d_array_sampled_images() {
+        let mut builder = SpirvBuilder::new(HwStage::Cs, (1, 1, 1));
+        builder.declare_resources(&[
+            SpirvDescriptor {
+                site: (0, 0),
+                role: Role::Resource,
+                static_sampler: false,
+                set: 0,
+                binding: 0,
+                kind: SpirvDescriptorKind::SampledImage3d,
+            },
+            SpirvDescriptor {
+                site: (0, 1),
+                role: Role::Resource,
+                static_sampler: false,
+                set: 0,
+                binding: 1,
+                kind: SpirvDescriptorKind::SampledImageCube,
+            },
+            SpirvDescriptor {
+                site: (0, 2),
+                role: Role::Resource,
+                static_sampler: false,
+                set: 0,
+                binding: 2,
+                kind: SpirvDescriptorKind::SampledImage2dArray,
+            },
+        ]);
+        let program = Program {
+            wave64: false,
+            vgprs: 0,
+            blocks: vec![crate::ir::Block {
+                offset: 0,
+                preds: Vec::new(),
+                phis: Vec::new(),
+                insts: Vec::new(),
+                exit: crate::ir::Exit::End,
+            }],
+            inputs: Vec::new(),
+        };
+        builder.lower_program(&program).unwrap();
+        let words = builder.finish();
+        let mut image_types = Vec::new();
+        let mut cursor = 5;
+        while cursor < words.len() {
+            let count = (words[cursor] >> 16) as usize;
+            assert!(count > 0 && cursor + count <= words.len());
+            if words[cursor] as u16 == 25 {
+                image_types.push((
+                    words[cursor + 3],
+                    words[cursor + 5],
+                    words[cursor + 7],
+                    words[cursor + 8],
+                ));
+            }
+            cursor += count;
+        }
+        assert!(image_types.contains(&(2, 0, 1, 0)), "missing Dim3D image");
+        assert!(image_types.contains(&(3, 0, 1, 0)), "missing DimCube image");
+        assert!(
+            image_types.contains(&(1, 1, 1, 0)),
+            "missing 2D array image"
+        );
+        validate_if_available(&words);
     }
 
     #[test]

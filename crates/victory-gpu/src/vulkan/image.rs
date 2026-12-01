@@ -15,6 +15,26 @@ pub(crate) struct VulkanImage {
 }
 
 impl VulkanImage {
+    fn is_block_compressed(format: vk::Format) -> bool {
+        matches!(
+            format,
+            vk::Format::BC1_RGBA_UNORM_BLOCK
+                | vk::Format::BC1_RGBA_SRGB_BLOCK
+                | vk::Format::BC2_UNORM_BLOCK
+                | vk::Format::BC2_SRGB_BLOCK
+                | vk::Format::BC3_UNORM_BLOCK
+                | vk::Format::BC3_SRGB_BLOCK
+                | vk::Format::BC4_UNORM_BLOCK
+                | vk::Format::BC4_SNORM_BLOCK
+                | vk::Format::BC5_UNORM_BLOCK
+                | vk::Format::BC5_SNORM_BLOCK
+                | vk::Format::BC6H_UFLOAT_BLOCK
+                | vk::Format::BC6H_SFLOAT_BLOCK
+                | vk::Format::BC7_UNORM_BLOCK
+                | vk::Format::BC7_SRGB_BLOCK
+        )
+    }
+
     pub(crate) fn new(
         context: &VulkanContext,
         width: u32,
@@ -29,8 +49,13 @@ impl VulkanImage {
             }
             _ => vk::ImageAspectFlags::COLOR,
         };
+        let compressed = Self::is_block_compressed(format);
         let usage = if aspect.contains(vk::ImageAspectFlags::DEPTH) {
             vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST
+        } else if compressed {
+            vk::ImageUsageFlags::SAMPLED
                 | vk::ImageUsageFlags::TRANSFER_SRC
                 | vk::ImageUsageFlags::TRANSFER_DST
         } else {
@@ -122,8 +147,8 @@ impl VulkanImage {
         rects: &[vk::ClearRect],
     ) -> Result<()> {
         anyhow::ensure!(
-            self.aspect == vk::ImageAspectFlags::COLOR,
-            "color clear used with a depth image"
+            self.aspect == vk::ImageAspectFlags::COLOR && !Self::is_block_compressed(self.format),
+            "color clear requires an uncompressed color image"
         );
         let old_layout = self.layout;
         context.run_one_shot(|device, cmd| {
@@ -280,8 +305,8 @@ impl VulkanImage {
 
     pub(crate) fn prepare_storage(&mut self, context: &VulkanContext) -> Result<()> {
         anyhow::ensure!(
-            self.aspect == vk::ImageAspectFlags::COLOR,
-            "depth images cannot be bound as storage images"
+            self.aspect == vk::ImageAspectFlags::COLOR && !Self::is_block_compressed(self.format),
+            "depth or block-compressed images cannot be bound as storage images"
         );
         if self.layout == vk::ImageLayout::GENERAL {
             return Ok(());
@@ -321,6 +346,10 @@ impl VulkanImage {
         viewport: Option<vk::Viewport>,
         scissor: Option<vk::Rect2D>,
     ) -> Result<()> {
+        anyhow::ensure!(
+            self.aspect == vk::ImageAspectFlags::COLOR && !Self::is_block_compressed(self.format),
+            "render targets must use an uncompressed color format"
+        );
         let mut bindings = std::collections::BTreeMap::new();
         let mut attributes = Vec::with_capacity(input_layout.len());
         for input in input_layout {
@@ -590,7 +619,10 @@ impl VulkanImage {
         anyhow::ensure!(
             matches!(
                 self.format,
-                vk::Format::R8G8B8A8_UNORM | vk::Format::B8G8R8A8_UNORM
+                vk::Format::R8G8B8A8_UNORM
+                    | vk::Format::R8G8B8A8_SRGB
+                    | vk::Format::B8G8R8A8_UNORM
+                    | vk::Format::B8G8R8A8_SRGB
             ),
             "RGBA readback requires an 8-bit RGBA image"
         );
@@ -656,7 +688,10 @@ impl VulkanImage {
         context.destroy_host_buffer(staging);
         result?;
         self.layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
-        if self.format == vk::Format::B8G8R8A8_UNORM {
+        if matches!(
+            self.format,
+            vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
+        ) {
             for pixel in pixels.chunks_exact_mut(4) {
                 pixel.swap(0, 2);
             }
@@ -1043,5 +1078,50 @@ mod tests {
             .clear_depth(context, 0.75, 0, 1, &[])
             .expect("clearing Vulkan depth image");
         image.destroy(context);
+    }
+
+    #[test]
+    fn creates_supported_bc_texture_formats() {
+        let Ok(context) = crate::vulkan::context() else {
+            eprintln!("Skipping BC texture test: no Vulkan 1.3 device");
+            return;
+        };
+        let formats = [
+            vk::Format::BC1_RGBA_UNORM_BLOCK,
+            vk::Format::BC1_RGBA_SRGB_BLOCK,
+            vk::Format::BC2_UNORM_BLOCK,
+            vk::Format::BC2_SRGB_BLOCK,
+            vk::Format::BC3_UNORM_BLOCK,
+            vk::Format::BC3_SRGB_BLOCK,
+            vk::Format::BC4_UNORM_BLOCK,
+            vk::Format::BC4_SNORM_BLOCK,
+            vk::Format::BC5_UNORM_BLOCK,
+            vk::Format::BC5_SNORM_BLOCK,
+            vk::Format::BC6H_UFLOAT_BLOCK,
+            vk::Format::BC6H_SFLOAT_BLOCK,
+            vk::Format::BC7_UNORM_BLOCK,
+            vk::Format::BC7_SRGB_BLOCK,
+        ];
+        let mut created = 0;
+        for format in formats {
+            let properties = unsafe {
+                context
+                    .instance
+                    .get_physical_device_format_properties(context.physical_device, format)
+            };
+            if !properties
+                .optimal_tiling_features
+                .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
+            {
+                continue;
+            }
+            let image = VulkanImage::new(context, 8, 8, format)
+                .unwrap_or_else(|error| panic!("creating supported {format:?} texture: {error}"));
+            image.destroy(context);
+            created += 1;
+        }
+        if created == 0 {
+            eprintln!("Skipping BC texture creation: device supports no BC sampled formats");
+        }
     }
 }
