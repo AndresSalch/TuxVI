@@ -44,6 +44,8 @@ pub mod xmem_linux;
 #[cfg(not(windows))]
 pub mod ucrt_linux;
 #[cfg(not(windows))]
+pub mod bcrypt_linux;
+#[cfg(not(windows))]
 pub mod win32_linux;
 #[cfg(not(windows))]
 pub mod wasapi_linux;
@@ -90,6 +92,8 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(xmem_linux::module());
     #[cfg(not(windows))]
     all.push(ucrt_linux::module());
+    #[cfg(not(windows))]
+    all.push(bcrypt_linux::module());
     #[cfg(not(windows))]
     all.push(win32_linux::module());
     all

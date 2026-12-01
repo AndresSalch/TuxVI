@@ -342,6 +342,25 @@ impl LoadedImage {
                         *g_alloc8 = pool0;
                     }
                 }
+                let arena_base = (image_base + 0x75ddbc0) as *mut usize;
+                let arena_cap = (image_base + 0x75ddbc8) as *mut usize;
+                let arena_off = (image_base + 0x75ddbd0) as *mut usize;
+                if *arena_base == 0 && *arena_cap == 0 {
+                    let cap = 64 * 1024 * 1024usize;
+                    let ptr = libc::mmap(
+                        std::ptr::null_mut(),
+                        cap,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                        -1,
+                        0,
+                    );
+                    if ptr != libc::MAP_FAILED && !ptr.is_null() {
+                        *arena_base = ptr as usize;
+                        *arena_cap = cap;
+                        *arena_off = 0;
+                    }
+                }
             }
         }
         unsafe {
