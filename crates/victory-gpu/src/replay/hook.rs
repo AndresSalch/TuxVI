@@ -255,14 +255,7 @@ mod tests {
         value: u64,
     }
 
-    unsafe extern "win64" fn add(
-        this: *mut c_void,
-        a: u64,
-        b: u64,
-        c: u64,
-        d: u64,
-        e: f64,
-    ) -> u64 {
+    unsafe extern "win64" fn add(this: *mut c_void, a: u64, b: u64, c: u64, d: u64, e: f64) -> u64 {
         // SAFETY: one of the test's objects.
         unsafe { (*this.cast::<Object>()).value + a + b + c + d + e as u64 }
     }

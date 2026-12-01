@@ -54,6 +54,79 @@ pub(crate) struct ComputeHead {
     stage: Bytecode,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InputElement {
+    pub(crate) location: u32,
+    pub(crate) slot: u32,
+    pub(crate) offset: u32,
+    pub(crate) format: u32,
+    pub(crate) per_instance: bool,
+    pub(crate) step_rate: u32,
+}
+
+#[cfg(not(windows))]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawInputLayout {
+    elements: *const RawInputElement,
+    count: u32,
+}
+
+#[cfg(not(windows))]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawInputElement {
+    semantic_name: *const i8,
+    semantic_index: u32,
+    format: i32,
+    slot: u32,
+    aligned_offset: u32,
+    classification: i32,
+    step_rate: u32,
+}
+
+#[cfg(not(windows))]
+unsafe fn read_input_layout(layout: *const RawInputLayout) -> Option<Vec<InputElement>> {
+    if layout.is_null() {
+        return Some(Vec::new());
+    }
+    // SAFETY: the title passes a layout descriptor.
+    let layout = unsafe { layout.read_unaligned() };
+    if layout.count == 0 {
+        return Some(Vec::new());
+    }
+    if layout.count > 32 || layout.elements.is_null() {
+        return None;
+    }
+    // SAFETY: the title passes `count` input-element descriptions.
+    let raw = unsafe { std::slice::from_raw_parts(layout.elements, layout.count as usize) };
+    let mut next = [0u32; 32];
+    raw.iter()
+        .enumerate()
+        .map(|(location, element)| {
+            if element.slot >= 32 || !matches!(element.classification, 0 | 1) {
+                return None;
+            }
+            let format = crate::resource::pc_format(element.format as u32);
+            let bytes = u32::try_from(crate::resource::element(format)?.0).ok()?;
+            let offset = if element.aligned_offset == u32::MAX {
+                next[element.slot as usize].checked_next_multiple_of(bytes.clamp(1, 4))?
+            } else {
+                element.aligned_offset
+            };
+            next[element.slot as usize] = offset.checked_add(bytes)?;
+            Some(InputElement {
+                location: location as u32,
+                slot: element.slot,
+                offset,
+                format,
+                per_instance: element.classification == 1,
+                step_rate: element.step_rate,
+            })
+        })
+        .collect()
+}
+
 /// A shader container a title passed, shared by every pipeline with the
 /// same bytes.
 pub(crate) struct Shader {
@@ -93,7 +166,8 @@ static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None)
 
 /// For the memory lines: containers kept and their bytes, translations
 /// kept and the bytes of their host code. None of them is ever let go.
-static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static KEPT: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// What the shader table and the pipeline library keep in memory:
 /// containers and their bytes, translations and their bytes, the bytes of
@@ -129,13 +203,17 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 hash: full.to_hex()[..16].to_owned(),
                 container: bytes.to_vec(),
                 #[cfg(windows)]
-                ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
+                ambient: (stage == "compute")
+                    .then(|| crate::ambient::role(bytes))
+                    .flatten(),
                 #[cfg(windows)]
-                probe: crate::lightprobe::on().then(|| crate::lightprobe::role(bytes)).flatten(),
+                probe: crate::lightprobe::on()
+                    .then(|| crate::lightprobe::role(bytes))
+                    .flatten(),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
-            #[cfg(not(windows))]
-            spirv: OnceLock::new(),
+                #[cfg(not(windows))]
+                spirv: OnceLock::new(),
             })
         })
         .clone()
@@ -183,7 +261,10 @@ impl Shader {
                 }
                 if let Ok(t) = &done {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    KEPT[3].fetch_add(
+                        t.host.dxil.len() as u64,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
                 }
                 match &done {
                     Ok(t) => tracing::info!(
@@ -230,7 +311,9 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
     let host = crate::shader_cache::host_shader(container)?;
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
-        victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
+        victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => {
+            Some(cs.threads)
+        }
         _ => None,
     });
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
@@ -325,7 +408,8 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
 #[cfg(windows)]
 pub(crate) fn builder_quarantined(this: This) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    is_builder(this) && *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_QUARANTINE").is_some_and(|v| v == "1"))
+    is_builder(this)
+        && *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_QUARANTINE").is_some_and(|v| v == "1"))
 }
 
 /// Whether the title's pipeline `this` is one of the structure builder's.
@@ -342,7 +426,10 @@ pub(crate) fn builder_rests(why: &'static str) {
     b.rests = crate::frame::current() + 2;
     static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
-        tracing::warn!(why, "the ray-tracing structure builder rests for this frame and the next: its stages run all or none");
+        tracing::warn!(
+            why,
+            "the ray-tracing structure builder rests for this frame and the next: its stages run all or none"
+        );
     }
 }
 
@@ -361,7 +448,12 @@ pub(crate) fn builder_runs() -> bool {
     if b.whole {
         return true;
     }
-    let missing: Vec<String> = b.pipelines.iter().filter(|p| !make::now(p)).map(|p| make::hashes(p)).collect();
+    let missing: Vec<String> = b
+        .pipelines
+        .iter()
+        .filter(|p| !make::now(p))
+        .map(|p| make::hashes(p))
+        .collect();
     if !missing.is_empty() {
         b.off = b.pipelines.len();
         tracing::warn!(
@@ -422,8 +514,9 @@ fn stores_by_address(program: &victory_shader::NativeProgram) -> bool {
     };
     code.iter().any(|i| {
         matches!(i.encoding, Encoding::Flat | Encoding::Global)
-            && i.name()
-                .is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
+            && i.name().is_none_or(|n| {
+                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+            })
     })
 }
 
@@ -433,6 +526,10 @@ struct Pipeline {
     packet: [u32; 8],
     /// Each used stage's container.
     shaders: Vec<Arc<Shader>>,
+    #[cfg(not(windows))]
+    input_layout: Vec<InputElement>,
+    #[cfg(not(windows))]
+    root: Option<crate::root::RootRef>,
     /// Whether a list has bound it yet (its shaders are logged then).
     bound: std::sync::atomic::AtomicBool,
     /// What its host pipeline is made from, and the host pipeline once made
@@ -469,11 +566,28 @@ pub(crate) fn bound(this: This) {
     }
     #[cfg(not(windows))]
     if let Ok(vk) = crate::vulkan::context() {
-        let vs = p.shaders.iter().find(|s| s.stage == "vertex").and_then(|s| s.spirv());
-        let ps = p.shaders.iter().find(|s| s.stage == "pixel").and_then(|s| s.spirv());
-        let cs = p.shaders.iter().find(|s| s.stage == "compute").and_then(|s| s.spirv());
+        let vs = p
+            .shaders
+            .iter()
+            .find(|s| s.stage == "vertex")
+            .and_then(|s| s.spirv());
+        let ps = p
+            .shaders
+            .iter()
+            .find(|s| s.stage == "pixel")
+            .and_then(|s| s.spirv());
+        let cs = p
+            .shaders
+            .iter()
+            .find(|s| s.stage == "compute")
+            .and_then(|s| s.spirv());
         if let (Some(vs), Some(ps)) = (vs, ps)
-            && let Ok(gp) = vk.create_graphics_pipeline(&vs.words, &ps.words, ash::vk::Format::R8G8B8A8_UNORM, 0)
+            && let Ok(gp) = vk.create_graphics_pipeline(
+                &vs.words,
+                &ps.words,
+                ash::vk::Format::R8G8B8A8_UNORM,
+                0,
+            )
         {
             tracing::info!(pipeline = ?this, "compiled Xbox VS+PS to Vulkan graphics pipeline");
             vk.destroy_graphics_pipeline(gp);
@@ -486,11 +600,28 @@ pub(crate) fn bound(this: This) {
     }
     #[cfg(not(windows))]
     if let Ok(vk) = crate::vulkan::context() {
-        let vs = p.shaders.iter().find(|s| s.stage == "vertex").and_then(|s| s.spirv());
-        let ps = p.shaders.iter().find(|s| s.stage == "pixel").and_then(|s| s.spirv());
-        let cs = p.shaders.iter().find(|s| s.stage == "compute").and_then(|s| s.spirv());
+        let vs = p
+            .shaders
+            .iter()
+            .find(|s| s.stage == "vertex")
+            .and_then(|s| s.spirv());
+        let ps = p
+            .shaders
+            .iter()
+            .find(|s| s.stage == "pixel")
+            .and_then(|s| s.spirv());
+        let cs = p
+            .shaders
+            .iter()
+            .find(|s| s.stage == "compute")
+            .and_then(|s| s.spirv());
         if let (Some(vs), Some(ps)) = (vs, ps)
-            && let Ok(gp) = vk.create_graphics_pipeline(&vs.words, &ps.words, ash::vk::Format::R8G8B8A8_UNORM, 0)
+            && let Ok(gp) = vk.create_graphics_pipeline(
+                &vs.words,
+                &ps.words,
+                ash::vk::Format::R8G8B8A8_UNORM,
+                0,
+            )
         {
             tracing::info!(pipeline = ?this, "compiled Xbox VS+PS to Vulkan graphics pipeline");
             vk.destroy_graphics_pipeline(gp);
@@ -501,6 +632,57 @@ pub(crate) fn bound(this: This) {
             vk.destroy_compute_pipeline(cp);
         }
     }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn vulkan_shaders(
+    this: This,
+) -> Option<(
+    victory_shader::emit::spirv::SpirvShader,
+    victory_shader::emit::spirv::SpirvShader,
+)> {
+    if this.is_null() {
+        return None;
+    }
+    let pipeline = pipeline(this);
+    let vertex = pipeline
+        .shaders
+        .iter()
+        .find(|shader| shader.stage == "vertex")?
+        .spirv()?;
+    let pixel = pipeline
+        .shaders
+        .iter()
+        .find(|shader| shader.stage == "pixel")?
+        .spirv()?;
+    Some((vertex.clone(), pixel.clone()))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn vulkan_input_layout(this: This) -> Option<Vec<InputElement>> {
+    (!this.is_null()).then(|| pipeline(this).input_layout.clone())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn root_signature(this: This) -> Option<crate::root::RootRef> {
+    (!this.is_null())
+        .then(|| pipeline(this).root.clone())
+        .flatten()
+}
+
+#[cfg(not(windows))]
+pub(crate) fn vulkan_compute_shader(
+    this: This,
+) -> Option<victory_shader::emit::spirv::SpirvShader> {
+    if this.is_null() {
+        return None;
+    }
+    let shader = pipeline(this)
+        .shaders
+        .iter()
+        .find(|shader| shader.stage == "compute")?
+        .spirv()?;
+    Some(shader.clone())
 }
 
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
@@ -589,7 +771,10 @@ pub(crate) fn note_drop(this: This) {
 pub(crate) fn note_why(why: String) {
     crate::capture::op(0, || format!("DROPPED {why}"));
     let mut drops = DROPS.lock().unwrap_or_else(|e| e.into_inner());
-    *drops.get_or_insert_with(HashMap::new).entry(why).or_default() += 1;
+    *drops
+        .get_or_insert_with(HashMap::new)
+        .entry(why)
+        .or_default() += 1;
 }
 
 /// The drops counted since the last call, most first (diagnostics).
@@ -617,6 +802,8 @@ fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
 fn hand_out(
     shaders: Vec<Arc<Shader>>,
     #[cfg(windows)] graphics: Option<Box<host::GraphicsState>>,
+    #[cfg(not(windows))] input_layout: Vec<InputElement>,
+    #[cfg(not(windows))] root: Option<crate::root::RootRef>,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
@@ -644,6 +831,10 @@ fn hand_out(
         #[cfg(windows)]
         builder,
         shaders,
+        #[cfg(not(windows))]
+        input_layout,
+        #[cfg(not(windows))]
+        root,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
@@ -660,12 +851,28 @@ pub(crate) extern "win64" fn create_graphics(
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
+    #[cfg(not(windows))]
+    // D3D12_GRAPHICS_PIPELINE_STATE_DESC::InputLayout starts at byte 536.
+    let Some(input_layout) = (unsafe {
+        read_input_layout(
+            std::ptr::from_ref(desc)
+                .cast::<u8>()
+                .add(536)
+                .cast::<RawInputLayout>(),
+        )
+    }) else {
+        return E_INVALIDARG;
+    };
     let stages = GRAPHICS_STAGES.iter().zip(&desc.stages);
     let shaders = stages.filter_map(|(s, c)| copy(s, c)).collect();
     hand_out(
         shaders,
         #[cfg(windows)]
         None,
+        #[cfg(not(windows))]
+        input_layout,
+        #[cfg(not(windows))]
+        crate::root::RootRef::retain(desc.root),
         iid,
         out,
     )
@@ -686,6 +893,10 @@ pub(crate) extern "win64" fn create_compute(
         copy("compute", &desc.stage).into_iter().collect(),
         #[cfg(windows)]
         None,
+        #[cfg(not(windows))]
+        Vec::new(),
+        #[cfg(not(windows))]
+        crate::root::RootRef::retain(desc.root),
         iid,
         out,
     )
@@ -760,6 +971,10 @@ pub(crate) extern "win64" fn create_stream(
     let mut shaders = Vec::new();
     #[cfg(windows)]
     let mut graphics = host::GraphicsState::default();
+    #[cfg(not(windows))]
+    let mut input_layout = Vec::new();
+    #[cfg(not(windows))]
+    let mut root = None;
     let mut at = 0;
     while at + 8 <= desc.size {
         // SAFETY: inside the stream the title passes.
@@ -777,6 +992,22 @@ pub(crate) extern "win64" fn create_stream(
             let code = unsafe { &*desc.stream.add(at + 8).cast::<Bytecode>() };
             shaders.extend(copy(stage, code));
         }
+        #[cfg(not(windows))]
+        if kind == 0 {
+            // SAFETY: root-signature stream subobjects contain an interface pointer.
+            let root_this = unsafe { desc.stream.add(at + 8).cast::<This>().read_unaligned() };
+            root = crate::root::RootRef::retain(root_this);
+        }
+        #[cfg(not(windows))]
+        if kind == 12 {
+            // SAFETY: the input-layout subobject stores its descriptor at +8.
+            let Some(layout) =
+                (unsafe { read_input_layout(desc.stream.add(at + 8).cast::<RawInputLayout>()) })
+            else {
+                return E_INVALIDARG;
+            };
+            input_layout = layout;
+        }
         #[cfg(windows)]
         // SAFETY: a whole subobject of this kind lies at `at`.
         unsafe {
@@ -788,6 +1019,10 @@ pub(crate) extern "win64" fn create_stream(
         shaders,
         #[cfg(windows)]
         Some(Box::new(graphics)),
+        #[cfg(not(windows))]
+        input_layout,
+        #[cfg(not(windows))]
+        root,
         iid,
         out,
     )
@@ -893,9 +1128,32 @@ mod tests {
                 none(),
             ],
         };
+        #[cfg(not(windows))]
+        let backing = {
+            let mut backing = vec![0u64; 80];
+            let desc_ptr = backing.as_mut_ptr().cast::<GraphicsHead>();
+            // SAFETY: the backing allocation is 640 bytes, the full standard
+            // graphics PSO description, and the header fits at its start.
+            unsafe {
+                desc_ptr.write(desc);
+                desc_ptr
+                    .cast::<u8>()
+                    .add(536)
+                    .cast::<RawInputLayout>()
+                    .write_unaligned(RawInputLayout {
+                        elements: std::ptr::null(),
+                        count: 0,
+                    });
+            }
+            backing
+        };
+        #[cfg(not(windows))]
+        let desc_ptr = backing.as_ptr().cast::<GraphicsHead>();
+        #[cfg(windows)]
+        let desc_ptr = &desc;
         let mut p = std::ptr::null();
         assert_eq!(
-            create_graphics(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p),
+            create_graphics(std::ptr::null(), desc_ptr, &PIPELINE_IIDS[0], &mut p),
             S_OK
         );
         assert_eq!(
@@ -904,12 +1162,81 @@ mod tests {
         );
         // A second pipeline with the same pixel shader shares its container.
         let mut q = std::ptr::null();
-        create_graphics(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut q);
+        create_graphics(std::ptr::null(), desc_ptr, &PIPELINE_IIDS[0], &mut q);
         assert!(Arc::ptr_eq(
             &pipeline(p).shaders[1],
             &pipeline(q).shaders[1]
         ));
         assert_eq!(slot::<extern "win64" fn(This) -> u32>(p, 0x10)(p), 0);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn reads_vertex_input_formats_slots_and_appended_offsets() {
+        let elements = [
+            RawInputElement {
+                semantic_name: std::ptr::null(),
+                semantic_index: 0,
+                format: 6,
+                slot: 0,
+                aligned_offset: 0,
+                classification: 0,
+                step_rate: 0,
+            },
+            RawInputElement {
+                semantic_name: std::ptr::null(),
+                semantic_index: 1,
+                format: 28,
+                slot: 0,
+                aligned_offset: u32::MAX,
+                classification: 0,
+                step_rate: 0,
+            },
+            RawInputElement {
+                semantic_name: std::ptr::null(),
+                semantic_index: 0,
+                format: 34,
+                slot: 1,
+                aligned_offset: 0,
+                classification: 1,
+                step_rate: 1,
+            },
+        ];
+        let layout = RawInputLayout {
+            elements: elements.as_ptr(),
+            count: elements.len() as u32,
+        };
+        // SAFETY: the layout and its elements remain alive for the call.
+        let parsed = unsafe { read_input_layout(&layout) }.expect("valid input layout");
+        assert_eq!(
+            parsed,
+            [
+                InputElement {
+                    location: 0,
+                    slot: 0,
+                    offset: 0,
+                    format: 6,
+                    per_instance: false,
+                    step_rate: 0,
+                },
+                InputElement {
+                    location: 1,
+                    slot: 0,
+                    offset: 12,
+                    format: 28,
+                    per_instance: false,
+                    step_rate: 0,
+                },
+                InputElement {
+                    location: 2,
+                    slot: 1,
+                    offset: 0,
+                    format: 34,
+                    per_instance: true,
+                    step_rate: 1,
+                },
+            ]
+        );
     }
 
     /// The stream layout the title builds (title+0x86f090): root
@@ -947,6 +1274,28 @@ mod tests {
         put(0x278, 14 | 3 << 32);
         put(0x280, 15 | 28 << 32);
         put(0x2a0, 1 << 32);
+        #[cfg(not(windows))]
+        let input = RawInputElement {
+            semantic_name: std::ptr::null(),
+            semantic_index: 0,
+            format: 6,
+            slot: 2,
+            aligned_offset: 4,
+            classification: 0,
+            step_rate: 0,
+        };
+        #[cfg(not(windows))]
+        // SAFETY: this is the input-layout descriptor storage at subobject +8.
+        unsafe {
+            stream
+                .as_mut_ptr()
+                .add(0x268)
+                .cast::<RawInputLayout>()
+                .write_unaligned(RawInputLayout {
+                    elements: std::ptr::from_ref(&input),
+                    count: 1,
+                });
+        }
         let desc = StreamDesc {
             size: stream.len(),
             stream: stream.as_ptr(),
@@ -964,5 +1313,17 @@ mod tests {
                 (1, 28)
             );
         }
+        #[cfg(not(windows))]
+        assert_eq!(
+            vulkan_input_layout(p).unwrap(),
+            [InputElement {
+                location: 0,
+                slot: 2,
+                offset: 4,
+                format: 6,
+                per_instance: false,
+                step_rate: 0,
+            }]
+        );
     }
 }

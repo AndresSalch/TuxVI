@@ -21,11 +21,17 @@ use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 #[cfg(not(windows))]
 type HANDLE = *mut c_void;
 #[cfg(not(windows))]
-unsafe fn CreateEventW(_sa: *const c_void, _mr: i32, _is: i32, _n: *const u16) -> HANDLE { super::win32_linux::new_sync_handle() as HANDLE }
+unsafe fn CreateEventW(sa: *const c_void, mr: i32, is: i32, n: *const u16) -> HANDLE {
+    super::win32_linux::CreateEventW(sa.cast_mut(), mr, is, n) as HANDLE
+}
 #[cfg(not(windows))]
-unsafe fn SetEvent(_h: HANDLE) -> i32 { 1 }
+unsafe fn SetEvent(h: HANDLE) -> i32 {
+    super::win32_linux::SetEvent(h as isize)
+}
 #[cfg(not(windows))]
-unsafe fn CloseHandle(_h: HANDLE) -> i32 { 1 }
+unsafe fn CloseHandle(h: HANDLE) -> i32 {
+    super::win32_linux::CloseHandle(h as isize)
+}
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};

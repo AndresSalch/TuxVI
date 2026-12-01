@@ -827,8 +827,8 @@ pub extern "win64" fn c_fsopen(path: *const c_char, mode: *const c_char, _shflag
 pub extern "win64" fn c_wcsnicmp(a: *const u16, b: *const u16, n: usize) -> c_int {
     if a.is_null() || b.is_null() || n == 0 { return 0; }
     for i in 0..n {
-        let ca = char::from_u32(unsafe { *a.add(i) } as u32).unwrap_or(' ').to_ascii_lowercase() as i32;
-        let cb = char::from_u32(unsafe { *b.add(i) } as u32).unwrap_or(' ').to_ascii_lowercase() as i32;
+        let ca = char::from_u32(unsafe { *a.add(i) } as u32).unwrap_or('\0').to_ascii_lowercase() as i32;
+        let cb = char::from_u32(unsafe { *b.add(i) } as u32).unwrap_or('\0').to_ascii_lowercase() as i32;
         if ca != cb || ca == 0 { return ca - cb; }
     }
     0

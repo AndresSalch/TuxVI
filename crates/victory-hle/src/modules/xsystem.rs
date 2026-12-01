@@ -90,8 +90,8 @@ pub struct AnalyticsInfo {
 const OS: Version = Version {
     major: 10,
     minor: 0,
-    build: 22000,
-    revision: 0,
+    build: 26100,
+    revision: 10000,
 };
 
 fn text(s: &str) -> [u8; 64] {
@@ -327,6 +327,7 @@ pub mod device_type {
         }
 
         #[test]
+        #[cfg(windows)]
         fn other_keys_reach_the_host() {
             let mut key = std::ptr::null_mut();
             let path = w(r"Software\Microsoft\Windows NT\CurrentVersion");
@@ -381,7 +382,7 @@ mod tests {
         // SAFETY: written by the call.
         let info = unsafe { info.assume_init() };
         assert_eq!(size_of::<AnalyticsInfo>(), 0x90);
-        assert_eq!(info.os.build, 22000);
+        assert_eq!(info.os.build, 26100);
         assert_eq!(&info.form[..14], b"Xbox Series X\0");
     }
 }

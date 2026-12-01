@@ -78,6 +78,20 @@ pub(crate) extern "win64" fn release(this: This) -> u32 {
     refs.load(Ordering::Relaxed)
 }
 
+/// Calls an interface's release slot, allowing retained objects with
+/// different concrete layouts to be released safely.
+pub(crate) fn release_interface(this: This) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: `this` points to one of our COM-compatible objects, whose
+    // third vtable entry is its concrete release implementation.
+    unsafe {
+        let function = *(*this).functions.add(2);
+        std::mem::transmute::<*const (), extern "win64" fn(This) -> u32>(function)(this)
+    }
+}
+
 /// Answers an interface query (or any call handing out an object): a new
 /// reference to `found`, or null and `E_NOINTERFACE`.
 pub(crate) fn answer(kind: usize, iid: *const Iid, found: Option<This>, out: *mut This) -> HRESULT {

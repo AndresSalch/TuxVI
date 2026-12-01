@@ -2,7 +2,9 @@
 //! so fence signals complete at once.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(windows)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -110,7 +112,9 @@ fn split() -> bool {
 #[cfg(windows)]
 pub(crate) fn cuts() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    waits() && split() && *ON.get_or_init(|| std::env::var_os("VICTORY_CUT_WAITS").is_none_or(|v| v != "0"))
+    waits()
+        && split()
+        && *ON.get_or_init(|| std::env::var_os("VICTORY_CUT_WAITS").is_none_or(|v| v != "0"))
 }
 
 /// Whether a present runs what queues still hold (on by default: a wait
@@ -370,10 +374,15 @@ pub(crate) fn release_held(all: bool) {
                         // each range shaders write compared once).
                         #[cfg(feature = "diagnostics")]
                         {
-                            let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
+                            let waits = held
+                                .iter()
+                                .take_while(|h| matches!(h, Held::Value(_)))
+                                .count();
                             if waits > 0
                                 && matches!(held.get(waits), Some(Held::Run(..)))
-                                && held[..waits].iter().all(|h| matches!(h, Held::Value(w) if w.met()))
+                                && held[..waits]
+                                    .iter()
+                                    .all(|h| matches!(h, Held::Value(w) if w.met()))
                             {
                                 crate::copystat::add(crate::copystat::C::PartsTogether, 1);
                             }
@@ -563,9 +572,9 @@ extern "win64" fn release(this: This) -> u32 {
     left
 }
 
-/// Runs the lists' host lists and waits for them (decision 0007). A queue
-/// that waits for a fence keeps them until the fence is reached.
-extern "win64" fn execute(this: This, count: u32, lists: *const This) {
+/// Runs host lists on Windows and submits supported Vulkan work on Linux.
+/// Linux's current Vulkan submissions wait for GPU completion before returning.
+pub(crate) extern "win64" fn execute(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
         return;
     }
@@ -595,7 +604,11 @@ extern "win64" fn execute(this: This, count: u32, lists: *const This) {
             if !unmet.is_empty() {
                 static SEEN: AtomicU64 = AtomicU64::new(0);
                 if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
-                    tracing::info!(kind = queue(this).kind, ?unmet, "a submission is held for a memory value");
+                    tracing::info!(
+                        kind = queue(this).kind,
+                        ?unmet,
+                        "a submission is held for a memory value"
+                    );
                 }
                 lock(&queue(this).held).extend(unmet.into_iter().map(Held::Value));
                 let mut waiting = lock(&WAITING);
@@ -637,10 +650,21 @@ extern "win64" fn execute(this: This, count: u32, lists: *const This) {
         release_held(false);
         return;
     }
-    let _ = this;
-    static ONCE: AtomicBool = AtomicBool::new(false);
-    if !ONCE.swap(true, Ordering::Relaxed) {
-        tracing::warn!(count, "command lists submitted; no host GPU runs them");
+    #[cfg(not(windows))]
+    {
+        let _ = this;
+        // SAFETY: the title passes `count` command lists.
+        let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        let _ = crate::list::execute_vk(lists);
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let _ = this;
+        static ONCE: AtomicBool = AtomicBool::new(false);
+        if !ONCE.swap(true, Ordering::Relaxed) {
+            tracing::warn!(count, "command lists submitted; no host GPU runs them");
+        }
     }
 }
 
@@ -690,7 +714,10 @@ fn planes_seen(planes: u32, parameters: *const Plane) -> bool {
 fn overlay_resource(parameters: *const Plane) -> Option<This> {
     // Read only the second prefix at the 72-byte retail PresentX stride. A
     // caller using a different layout can still present its base plane safely.
-    let second = parameters.cast::<RetailPlane>().wrapping_add(1).cast::<u8>();
+    let second = parameters
+        .cast::<RetailPlane>()
+        .wrapping_add(1)
+        .cast::<u8>();
     let mut prefix = [0; size_of::<Plane>()];
     if !crate::host::read_into(second, &mut prefix) {
         return None;
@@ -725,7 +752,7 @@ extern "win64" fn signal2_x(
 }
 /// Markers and events only matter to profilers.
 extern "win64" fn marker(_: This) {}
-extern "win64" fn signal(this: This, fence: This, value: u64) -> HRESULT {
+pub(crate) extern "win64" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
@@ -751,11 +778,9 @@ extern "win64" fn signal(this: This, fence: This, value: u64) -> HRESULT {
 }
 /// From here on the queue runs nothing it is given until `fence` reaches
 /// `value`: how the console orders work between queues (the title's
-/// compute queue waits for the depth the graphics queue draws). Our
-/// submissions run when they are made, so a wait for a value already
-/// reached is nothing; otherwise what the queue is given next is held
-/// ([`Held`]) until a signal or a list's bottom-of-pipe write gets the
-/// fence there.
+/// compute queue waits for the depth the graphics queue draws). Windows
+/// submissions hold later work until the value is reached; Linux's
+/// synchronous submissions block this call on the fence.
 extern "win64" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
@@ -768,11 +793,21 @@ extern "win64" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         {
             static CALLS: AtomicU64 = AtomicU64::new(0);
             if CALLS.fetch_add(1, Ordering::Relaxed) < 8 {
-                tracing::info!(kind = queue(this).kind, now, value, "a queue is told to wait for a fence");
+                tracing::info!(
+                    kind = queue(this).kind,
+                    now,
+                    value,
+                    "a queue is told to wait for a fence"
+                );
             }
         }
         #[cfg(feature = "diagnostics")]
-        crate::capture::op(this as usize, || format!("WAIT queue kind {} for fence {fence:?} value {value} (now {now})", queue(this).kind));
+        crate::capture::op(this as usize, || {
+            format!(
+                "WAIT queue kind {} for fence {fence:?} value {value} (now {now})",
+                queue(this).kind
+            )
+        });
         if behind::on() && waits() {
             behind::wait(this, fence, value);
             return S_OK;
@@ -808,8 +843,16 @@ extern "win64" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             release_held(false);
         }
     }
-    let _ = (this, value);
-    S_OK
+    #[cfg(not(windows))]
+    {
+        let _ = this;
+        return crate::fence::wait_for_value(fence, value);
+    }
+    #[cfg(windows)]
+    {
+        let _ = (this, value);
+        S_OK
+    }
 }
 /// Ticks per second of GPU timestamps (see [`Written::GpuTimestamp`]).
 extern "win64" fn timestamp_frequency(_: This, out: *mut u64) -> HRESULT {
@@ -841,7 +884,8 @@ impl Written {
             Written::GpuTimestamp => {
                 static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
                 let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
-                let now = (elapsed.as_nanos() / (1_000_000_000 / u128::from(TIMESTAMP_FREQUENCY))) as u64;
+                let now =
+                    (elapsed.as_nanos() / (1_000_000_000 / u128::from(TIMESTAMP_FREQUENCY))) as u64;
                 #[cfg(all(windows, feature = "diagnostics"))]
                 crate::host::spans::stamped(at as usize, now);
                 as_loaded(now, at as usize, gpu_load())
@@ -871,7 +915,10 @@ impl Written {
 fn gpu_load() -> u64 {
     static LOAD: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *LOAD.get_or_init(|| {
-        let ms = std::env::var("VICTORY_GPU_LOAD_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+        let ms = std::env::var("VICTORY_GPU_LOAD_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0);
         ms * (TIMESTAMP_FREQUENCY / 1000)
     })
 }
@@ -988,13 +1035,23 @@ extern "win64" fn present(
     {
         let res = unsafe { *plane.resources };
         if let Some((ptr, desc)) = crate::resource::texture_memory(res)
-            && !ptr.is_null()
             && desc.width > 0
             && desc.height > 0
         {
-            let len = (desc.width as usize) * (desc.height as usize) * 4;
-            let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-            crate::vulkan::present::present_rgba(desc.width as u32, desc.height, bytes);
+            match crate::resource::readback_vulkan_texture(res) {
+                Ok(Some(bytes)) => {
+                    crate::vulkan::present::present_rgba(desc.width as u32, desc.height, &bytes);
+                }
+                Ok(None) if !ptr.is_null() => {
+                    let len = (desc.width as usize) * (desc.height as usize) * 4;
+                    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+                    crate::vulkan::present::present_rgba(desc.width as u32, desc.height, bytes);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::error!(%error, "reading back Vulkan present texture failed");
+                }
+            }
         }
     }
     #[cfg(windows)]
@@ -1013,20 +1070,26 @@ extern "win64" fn present(
         };
         let take_copy = |resource: This| {
             crate::resource::host_copy(resource).map(|copy| {
-                let state = crate::resource::host_transition(resource, COPY_SOURCE).map_or(COPY_SOURCE, |(_, before)| before);
+                let state = crate::resource::host_transition(resource, COPY_SOURCE)
+                    .map_or(COPY_SOURCE, |(_, before)| before);
                 crate::resource::host_transition(resource, state);
                 // (Lists not translated yet leave it in no state yet: the
                 // one it is in when its turn in the line comes.)
-                let state = if crate::list::thin::wanted() { u32::MAX } else { state };
+                let state = if crate::list::thin::wanted() {
+                    u32::MAX
+                } else {
+                    state
+                };
                 (resource as usize, copy, state)
             })
         };
         let texture = base_res.and_then(take_copy);
-        let overlay = (planes > 1 && !plane_parameters.is_null() && planes_seen(planes, plane_parameters))
-            .then(|| overlay_resource(plane_parameters))
-            .flatten()
-            .filter(|&over_res| base_res != Some(over_res))
-            .and_then(take_copy);
+        let overlay =
+            (planes > 1 && !plane_parameters.is_null() && planes_seen(planes, plane_parameters))
+                .then(|| overlay_resource(plane_parameters))
+                .flatten()
+                .filter(|&over_res| base_res != Some(over_res))
+                .and_then(take_copy);
         let resource = texture.as_ref().map_or(0, |t| t.0);
         behind::present(
             this,
@@ -1068,7 +1131,10 @@ extern "win64" fn present(
             texture,
             state,
             overlay.as_ref().map(|(_, tex, st)| (*tex, *st)),
-            Shown { frame, resource: resource as usize },
+            Shown {
+                frame,
+                resource: resource as usize,
+            },
         );
         crate::resource::host_transition(resource, state);
         if let Some((over_res, _, over_state)) = overlay {
@@ -1250,7 +1316,9 @@ extern "win64" fn copy_page_mappings(
     }
     if !ok {
         static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));
+        ONCE.call_once(|| {
+            tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed")
+        });
     }
     S_OK
 }
@@ -1354,6 +1422,31 @@ mod tests {
         assert_eq!(slot::<extern "win64" fn(This) -> u32>(q, 0x10)(q), 0);
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn queue_wait_blocks_until_another_thread_signals() {
+        let mut fence = std::ptr::null();
+        assert_eq!(
+            crate::fence::create(
+                std::ptr::null(),
+                0,
+                0,
+                &crate::fence::FENCE_IIDS[0],
+                &mut fence,
+            ),
+            S_OK
+        );
+        let fence_addr = fence as usize;
+        let waiter = std::thread::spawn(move || wait(std::ptr::null(), fence_addr as This, 5));
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        assert_eq!(crate::fence::signal(fence, 5), S_OK);
+        assert_eq!(waiter.join().unwrap(), S_OK);
+        assert_eq!(
+            slot::<extern "win64" fn(This) -> u32>(fence, 0x10)(fence),
+            0
+        );
+    }
+
     /// The title's compute queue: `{COMPUTE, 0, pipe 1, queue 0}`.
     #[test]
     fn console_queues_are_created_as_on_pc() {
@@ -1383,7 +1476,10 @@ mod tests {
     #[test]
     fn a_pair_of_timestamps_shows_the_load_it_is_given() {
         let (start, end) = (0xd_0419_6698, 0xd_0419_6690);
-        assert_eq!(as_loaded(5_000_000, end, 4_000_000) - as_loaded(5_000_000, start, 4_000_000), 4_000_000);
+        assert_eq!(
+            as_loaded(5_000_000, end, 4_000_000) - as_loaded(5_000_000, start, 4_000_000),
+            4_000_000
+        );
         assert_eq!(as_loaded(5_000_000, start, 0), 5_000_000);
         assert_eq!(as_loaded(5, start, 100), 1);
     }

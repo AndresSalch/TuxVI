@@ -22,6 +22,8 @@ pub mod gameinput;
 pub mod kernel;
 #[cfg(windows)]
 pub mod lifecycle;
+#[cfg(not(windows))]
+pub mod lifecycle_linux;
 #[cfg(windows)]
 pub mod media;
 #[cfg(windows)]
@@ -73,6 +75,8 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(files::module());
     #[cfg(windows)]
     all.push(lifecycle::module());
+    #[cfg(not(windows))]
+    all.push(lifecycle_linux::module());
     #[cfg(windows)]
     all.push(net::module());
     all.push(rpcrt4::module());

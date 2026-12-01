@@ -146,7 +146,9 @@ pub extern "win64" fn serialize(
     #[cfg(not(windows))]
     return native::ser(VersionedDesc { version, desc }, blob);
     static FUNCTION: OnceLock<Option<usize>> = OnceLock::new();
-    let Some(address) = host_export(&FUNCTION, c"D3D12SerializeRootSignature") else { return E_NOTIMPL; };
+    let Some(address) = host_export(&FUNCTION, c"D3D12SerializeRootSignature") else {
+        return E_NOTIMPL;
+    };
     // SAFETY: the export has this signature; it takes what the title passed.
     let hr =
         unsafe { std::mem::transmute::<usize, Serialize>(address)(&desc, version, blob, error) };
@@ -164,12 +166,17 @@ pub extern "win64" fn serialize_versioned(
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
-    let desc = VersionedDesc { desc: without_console_flags(desc.desc), ..desc };
+    let desc = VersionedDesc {
+        desc: without_console_flags(desc.desc),
+        ..desc
+    };
     clear(error);
     #[cfg(not(windows))]
     return native::ser(desc, blob);
     static FUNCTION: OnceLock<Option<usize>> = OnceLock::new();
-    let Some(address) = host_export(&FUNCTION, c"D3D12SerializeVersionedRootSignature") else { return E_NOTIMPL; };
+    let Some(address) = host_export(&FUNCTION, c"D3D12SerializeVersionedRootSignature") else {
+        return E_NOTIMPL;
+    };
     // SAFETY: the export has this signature; it takes what the title passed.
     let hr =
         unsafe { std::mem::transmute::<usize, SerializeVersioned>(address)(&desc, blob, error) };
@@ -212,6 +219,145 @@ struct RootSignature {
     object: Object,
     /// The serialized form, kept for translating pipelines later.
     blob: Vec<u8>,
+}
+
+#[cfg(not(windows))]
+pub(crate) struct RootRef(This);
+
+#[cfg(not(windows))]
+impl RootRef {
+    pub(crate) fn retain(this: This) -> Option<Self> {
+        if this.is_null() {
+            return None;
+        }
+        object::add_ref(this);
+        Some(Self(this))
+    }
+
+    pub(crate) fn this(&self) -> This {
+        self.0
+    }
+}
+
+#[cfg(not(windows))]
+impl Clone for RootRef {
+    fn clone(&self) -> Self {
+        object::add_ref(self.0);
+        Self(self.0)
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for RootRef {
+    fn drop(&mut self) {
+        object::release_interface(self.0);
+    }
+}
+
+#[cfg(not(windows))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VulkanRootInfo {
+    pub(crate) parameters: Vec<VulkanRootParameter>,
+    pub(crate) static_samplers: Vec<VulkanStaticSampler>,
+    pub(crate) push_constant_dwords: u32,
+    pub(crate) flags: u32,
+}
+
+#[cfg(not(windows))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VulkanStaticSampler {
+    pub(crate) filter: u32,
+    pub(crate) address_u: u32,
+    pub(crate) address_v: u32,
+    pub(crate) address_w: u32,
+    pub(crate) mip_lod_bias: u32,
+    pub(crate) max_anisotropy: u32,
+    pub(crate) comparison_func: u32,
+    pub(crate) border_color: u32,
+    pub(crate) min_lod: u32,
+    pub(crate) max_lod: u32,
+    pub(crate) shader_register: u32,
+    pub(crate) register_space: u32,
+    pub(crate) visibility: u32,
+}
+
+#[cfg(not(windows))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VulkanRootParameter {
+    pub(crate) kind: VulkanRootParameterKind,
+    pub(crate) visibility: u32,
+}
+
+#[cfg(not(windows))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum VulkanRootParameterKind {
+    Table(Vec<VulkanDescriptorRange>),
+    Constants {
+        shader_register: u32,
+        register_space: u32,
+        count: u32,
+        push_offset_dwords: u32,
+    },
+    Cbv {
+        shader_register: u32,
+        register_space: u32,
+    },
+    Srv {
+        shader_register: u32,
+        register_space: u32,
+    },
+    Uav {
+        shader_register: u32,
+        register_space: u32,
+    },
+}
+
+#[cfg(not(windows))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VulkanDescriptorRange {
+    pub(crate) kind: u32,
+    pub(crate) count: u32,
+    pub(crate) base_register: u32,
+    pub(crate) register_space: u32,
+    pub(crate) offset: u32,
+}
+
+#[cfg(not(windows))]
+pub(crate) fn vulkan_info(this: This) -> anyhow::Result<VulkanRootInfo> {
+    anyhow::ensure!(!this.is_null(), "null D3D12 root signature");
+    // SAFETY: the title passes a live object created by `create`.
+    let root = unsafe { &*this.cast::<RootSignature>() };
+    native::vulkan_info(&root.blob)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn pack_vulkan_constants(
+    root: Option<&RootRef>,
+    values: &[[u32; 64]; 32],
+) -> anyhow::Result<Vec<u32>> {
+    let Some(root) = root else {
+        return Ok(Vec::new());
+    };
+    let info = vulkan_info(root.this())?;
+    let mut packed = vec![0; info.push_constant_dwords as usize];
+    for (index, parameter) in info.parameters.iter().enumerate() {
+        let VulkanRootParameterKind::Constants {
+            count,
+            push_offset_dwords,
+            ..
+        } = &parameter.kind
+        else {
+            continue;
+        };
+        let start = *push_offset_dwords as usize;
+        let end = start + *count as usize;
+        anyhow::ensure!(
+            end <= packed.len(),
+            "root-constant range exceeds its layout"
+        );
+        packed[start..end].copy_from_slice(&values[index][..*count as usize]);
+    }
+    Ok(packed)
 }
 
 /// Device method.
@@ -419,6 +565,116 @@ mod tests {
             ),
             S_FALSE
         );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn native_root_blobs_preserve_constants_and_descriptor_ranges() {
+        let mut blob = b"VRS0".to_vec();
+        for value in [1u32, 2, 0, 1] {
+            blob.extend_from_slice(&value.to_le_bytes());
+        }
+        let mut constants = [0u32; 8];
+        constants[0] = 1;
+        constants[2] = 3;
+        constants[3] = 2;
+        constants[4] = 4;
+        constants[6] = 0;
+        for value in constants {
+            blob.extend_from_slice(&value.to_le_bytes());
+        }
+        let mut table = [0u32; 8];
+        table[0] = 0;
+        table[2] = 1;
+        table[6] = 5;
+        for value in table {
+            blob.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in [0u32, 8, 4, 2, 0, 0] {
+            blob.extend_from_slice(&value.to_le_bytes());
+        }
+
+        let parsed = native::vulkan_info(&blob).expect("valid native root signature");
+        assert_eq!(parsed.push_constant_dwords, 4);
+        assert_eq!(parsed.flags, 1);
+        assert_eq!(
+            parsed.parameters[0].kind,
+            VulkanRootParameterKind::Constants {
+                shader_register: 3,
+                register_space: 2,
+                count: 4,
+                push_offset_dwords: 0,
+            }
+        );
+        assert_eq!(parsed.parameters[1].visibility, 5);
+        assert_eq!(
+            parsed.parameters[1].kind,
+            VulkanRootParameterKind::Table(vec![VulkanDescriptorRange {
+                kind: 0,
+                count: 8,
+                base_register: 4,
+                register_space: 2,
+                offset: 0,
+            }])
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn root_constants_pack_at_their_vulkan_push_constant_offsets() {
+        let mut blob = b"VRS0".to_vec();
+        for value in [1u32, 2, 0, 0] {
+            blob.extend_from_slice(&value.to_le_bytes());
+        }
+        let mut first = [0u32; 8];
+        first[0] = 1;
+        first[2] = 0;
+        first[3] = 0;
+        first[4] = 2;
+        blob.extend(first.into_iter().flat_map(u32::to_le_bytes));
+        let mut second = [0u32; 8];
+        second[0] = 1;
+        second[2] = 1;
+        second[4] = 1;
+        blob.extend(second.into_iter().flat_map(u32::to_le_bytes));
+
+        let mut root = std::ptr::null();
+        assert_eq!(
+            create(
+                std::ptr::null(),
+                0,
+                blob.as_ptr(),
+                blob.len(),
+                &ROOT_SIGNATURE_IIDS[0],
+                &mut root,
+            ),
+            S_OK
+        );
+        let root_ref = RootRef::retain(root).expect("retained root signature");
+        let mut values = [[0u32; 64]; 32];
+        values[0][0] = 0x1122_3344;
+        values[0][1] = 0x5566_7788;
+        values[1][0] = 0xaabb_ccdd;
+        assert_eq!(
+            pack_vulkan_constants(Some(&root_ref), &values).expect("packed root constants"),
+            [0x1122_3344, 0x5566_7788, 0xaabb_ccdd]
+        );
+        drop(root_ref);
+        assert_eq!(object::release(root), 0);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn native_root_parser_rejects_truncated_ranges() {
+        let mut blob = b"VRS0".to_vec();
+        for value in [1u32, 1, 0, 0] {
+            blob.extend_from_slice(&value.to_le_bytes());
+        }
+        let mut table = [0u32; 8];
+        table[0] = 0;
+        table[2] = 1;
+        blob.extend(table.into_iter().flat_map(u32::to_le_bytes));
+        assert!(native::vulkan_info(&blob).is_err());
     }
 
     #[test]
@@ -662,18 +918,38 @@ pub(super) mod native {
     use crate::object::S_OK;
 
     const BLOB_IIDS: [Iid; 2] = [
-        guid(0x8ba5fb08, 0x5195, 0x40e2, [0xac, 0x58, 0x0d, 0x98, 0x9c, 0x3a, 0x01, 0x02]),
+        guid(
+            0x8ba5fb08,
+            0x5195,
+            0x40e2,
+            [0xac, 0x58, 0x0d, 0x98, 0x9c, 0x3a, 0x01, 0x02],
+        ),
         PAGEABLE_IIDS[2],
     ];
-    const V0_IID: Iid = guid(0x34ab647b, 0x3cc8, 0x46ac, [0x84, 0x1b, 0xc0, 0x96, 0x56, 0x45, 0xc0, 0x46]);
-    const V1_IID: Iid = guid(0x7f91ce67, 0x090c, 0x4bb7, [0xb7, 0x8e, 0xed, 0x8f, 0xf2, 0xe3, 0x1d, 0xa0]);
+    const V0_IID: Iid = guid(
+        0x34ab647b,
+        0x3cc8,
+        0x46ac,
+        [0x84, 0x1b, 0xc0, 0x96, 0x56, 0x45, 0xc0, 0x46],
+    );
+    const V1_IID: Iid = guid(
+        0x7f91ce67,
+        0x090c,
+        0x4bb7,
+        [0xb7, 0x8e, 0xed, 0x8f, 0xf2, 0xe3, 0x1d, 0xa0],
+    );
 
     #[repr(C)]
-    struct RootBlob { object: Object, data: Vec<u8> }
+    struct RootBlob {
+        object: Object,
+        data: Vec<u8>,
+    }
     extern "win64" fn bq(t: This, i: *const Iid, o: *mut This) -> HRESULT {
         object::answer(ROOT_SIGNATURE, i, object::is(i, &BLOB_IIDS).then_some(t), o)
     }
-    extern "win64" fn br(t: This) -> u32 { object::release_boxed::<RootBlob>(t) }
+    extern "win64" fn br(t: This) -> u32 {
+        object::release_boxed::<RootBlob>(t)
+    }
     extern "win64" fn bp(t: This) -> *mut c_void {
         unsafe { (&*(t.cast::<RootBlob>())).data.as_ptr().cast_mut().cast() }
     }
@@ -682,75 +958,347 @@ pub(super) mod native {
     }
     static BLOB_FNS: Table<8> = {
         let mut f = object::missing_table::<ROOT_SIGNATURE, 8>();
-        f[0] = bq as _; f[2] = br as _; f[3] = bp as _; f[4] = bs as _;
+        f[0] = bq as _;
+        f[2] = br as _;
+        f[3] = bp as _;
+        f[4] = bs as _;
         Table(f)
     };
 
-    #[repr(C)] #[derive(Clone, Copy)]
-    struct RP { kind: u32, _p: u32, pay: [u64; 2], vis: u32, _p2: u32 }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct RP {
+        kind: u32,
+        _p: u32,
+        pay: [u64; 2],
+        vis: u32,
+        _p2: u32,
+    }
 
     pub(crate) fn ser(vd: VersionedDesc, blob: *mut *mut c_void) -> HRESULT {
-        if blob.is_null() { return E_INVALIDARG; }
+        if blob.is_null() {
+            return E_INVALIDARG;
+        }
         let mut out = b"VRS0".to_vec();
-        for x in [vd.version, vd.desc.parameter_count, vd.desc.sampler_count, vd.desc.flags] {
+        for x in [
+            vd.version,
+            vd.desc.parameter_count,
+            vd.desc.sampler_count,
+            vd.desc.flags,
+        ] {
             out.extend_from_slice(&x.to_le_bytes());
         }
-        let (pc, sc, rs) = (vd.desc.parameter_count as usize, vd.desc.sampler_count as usize, if vd.version >= 2 { 32 } else { 24 });
+        let (pc, sc, rs) = (
+            vd.desc.parameter_count as usize,
+            vd.desc.sampler_count as usize,
+            if vd.version >= 2 { 32 } else { 24 },
+        );
         if pc > 0 && !vd.desc.parameters.is_null() {
             for p in unsafe { std::slice::from_raw_parts(vd.desc.parameters.cast::<RP>(), pc) } {
-                out.extend_from_slice(unsafe { std::slice::from_raw_parts((p as *const RP).cast::<u8>(), 32) });
+                out.extend_from_slice(unsafe {
+                    std::slice::from_raw_parts((p as *const RP).cast::<u8>(), 32)
+                });
                 let rc = (p.pay[0] & 0xffff_ffff) as usize;
                 if p.kind == 0 && rc > 0 && p.pay[1] != 0 {
-                    out.extend_from_slice(unsafe { std::slice::from_raw_parts(p.pay[1] as *const u8, rc * rs) });
+                    out.extend_from_slice(unsafe {
+                        std::slice::from_raw_parts(p.pay[1] as *const u8, rc * rs)
+                    });
                 }
             }
         }
         if sc > 0 && !vd.desc.samplers.is_null() {
-            out.extend_from_slice(unsafe { std::slice::from_raw_parts(vd.desc.samplers.cast::<u8>(), sc * 52) });
+            out.extend_from_slice(unsafe {
+                std::slice::from_raw_parts(vd.desc.samplers.cast::<u8>(), sc * 52)
+            });
         }
-        unsafe { *blob = Box::into_raw(Box::new(RootBlob { object: Object::new(&BLOB_FNS), data: out })).cast() };
+        unsafe {
+            *blob = Box::into_raw(Box::new(RootBlob {
+                object: Object::new(&BLOB_FNS),
+                data: out,
+            }))
+            .cast()
+        };
         S_OK
     }
 
     #[repr(C)]
-    struct Deser { object: Object, v0: bool, vd: VersionedDesc, params: Vec<RP>, ranges: Vec<Vec<u8>>, samplers: Vec<u8> }
-    extern "win64" fn dq(t: This, i: *const Iid, o: *mut This) -> HRESULT {
-        object::answer(ROOT_SIGNATURE, i, object::is(i, &[V0_IID, V1_IID, PAGEABLE_IIDS[2]]).then_some(t), o)
+    struct Deser {
+        object: Object,
+        v0: bool,
+        vd: VersionedDesc,
+        params: Vec<RP>,
+        ranges: Vec<Vec<u8>>,
+        samplers: Vec<u8>,
     }
-    extern "win64" fn dr(t: This) -> u32 { object::release_boxed::<Deser>(t) }
+    extern "win64" fn dq(t: This, i: *const Iid, o: *mut This) -> HRESULT {
+        object::answer(
+            ROOT_SIGNATURE,
+            i,
+            object::is(i, &[V0_IID, V1_IID, PAGEABLE_IIDS[2]]).then_some(t),
+            o,
+        )
+    }
+    extern "win64" fn dr(t: This) -> u32 {
+        object::release_boxed::<Deser>(t)
+    }
     extern "win64" fn dg(t: This) -> *const c_void {
         let d = unsafe { &*(t.cast::<Deser>()) };
-        if d.v0 { (&d.vd.desc as *const Desc).cast() } else { (&d.vd as *const VersionedDesc).cast() }
+        if d.v0 {
+            (&d.vd.desc as *const Desc).cast()
+        } else {
+            (&d.vd as *const VersionedDesc).cast()
+        }
     }
     extern "win64" fn da(t: This, _: u32, o: *mut *const VersionedDesc) -> HRESULT {
-        if o.is_null() { return E_INVALIDARG; }
+        if o.is_null() {
+            return E_INVALIDARG;
+        }
         unsafe { *o = &(&*(t.cast::<Deser>())).vd };
         S_OK
     }
     static DESER_FNS: Table<8> = {
         let mut f = object::missing_table::<ROOT_SIGNATURE, 8>();
-        f[0] = dq as _; f[2] = dr as _; f[3] = dg as _; f[4] = da as _;
+        f[0] = dq as _;
+        f[2] = dr as _;
+        f[3] = dg as _;
+        f[4] = da as _;
         Table(f)
     };
 
+    pub(crate) fn vulkan_info(b: &[u8]) -> anyhow::Result<VulkanRootInfo> {
+        anyhow::ensure!(
+            b.len() >= 20 && &b[..4] == b"VRS0",
+            "unsupported root-signature blob"
+        );
+        let u32_at = |offset: usize| -> anyhow::Result<u32> {
+            let bytes = b
+                .get(
+                    offset
+                        ..offset.checked_add(4).ok_or_else(|| {
+                            anyhow::anyhow!("root-signature field offset overflow")
+                        })?,
+                )
+                .ok_or_else(|| anyhow::anyhow!("truncated root-signature field"))?;
+            Ok(u32::from_le_bytes(
+                bytes.try_into().expect("four-byte range"),
+            ))
+        };
+        let version = u32_at(4)?;
+        anyhow::ensure!(
+            (1..=2).contains(&version),
+            "unsupported root-signature version {version}"
+        );
+        let parameter_count = u32_at(8)? as usize;
+        let sampler_count = u32_at(12)? as usize;
+        let flags = u32_at(16)?;
+        anyhow::ensure!(
+            parameter_count <= 64,
+            "root signature has too many parameters"
+        );
+        anyhow::ensure!(
+            sampler_count <= 2048,
+            "root signature has too many static samplers"
+        );
+
+        let range_stride = if version >= 2 { 32 } else { 24 };
+        let mut cursor = 20usize;
+        let mut push_constant_dwords = 0u32;
+        let mut parameters = Vec::with_capacity(parameter_count);
+        for _ in 0..parameter_count {
+            let end = cursor
+                .checked_add(32)
+                .ok_or_else(|| anyhow::anyhow!("root-signature parameter offset overflow"))?;
+            let raw = b
+                .get(cursor..end)
+                .ok_or_else(|| anyhow::anyhow!("truncated root-signature parameter"))?;
+            let get = |offset: usize| {
+                u32::from_le_bytes(raw[offset..offset + 4].try_into().expect("four-byte field"))
+            };
+            let kind = get(0);
+            let visibility = get(24);
+            anyhow::ensure!(
+                visibility <= 7,
+                "unsupported root parameter visibility {visibility}"
+            );
+            let shader_register = get(8);
+            let register_space = get(12);
+            let parameter_kind = match kind {
+                0 => {
+                    let range_count = shader_register as usize;
+                    anyhow::ensure!(
+                        range_count <= 4096,
+                        "root table has too many descriptor ranges"
+                    );
+                    cursor = end;
+                    let mut ranges = Vec::with_capacity(range_count);
+                    let mut table_offset = 0u32;
+                    for _ in 0..range_count {
+                        let range_end = cursor.checked_add(range_stride).ok_or_else(|| {
+                            anyhow::anyhow!("root descriptor-range offset overflow")
+                        })?;
+                        let range = b
+                            .get(cursor..range_end)
+                            .ok_or_else(|| anyhow::anyhow!("truncated root descriptor range"))?;
+                        let field = |offset: usize| {
+                            u32::from_le_bytes(
+                                range[offset..offset + 4]
+                                    .try_into()
+                                    .expect("four-byte range field"),
+                            )
+                        };
+                        let (offset_index, flags_index) =
+                            if version >= 2 { (20, 16) } else { (16, 20) };
+                        let raw_offset = field(offset_index);
+                        let effective_offset = if raw_offset == u32::MAX {
+                            table_offset
+                        } else {
+                            raw_offset
+                        };
+                        let descriptor_range = VulkanDescriptorRange {
+                            kind: field(0),
+                            count: field(4),
+                            base_register: field(8),
+                            register_space: field(12),
+                            offset: effective_offset,
+                        };
+                        anyhow::ensure!(
+                            descriptor_range.kind <= 3,
+                            "unsupported descriptor range kind {}",
+                            descriptor_range.kind
+                        );
+                        let _range_flags = (version >= 2).then(|| field(flags_index));
+                        table_offset = effective_offset
+                            .checked_add(descriptor_range.count)
+                            .ok_or_else(|| {
+                                anyhow::anyhow!("root descriptor table size overflow")
+                            })?;
+                        ranges.push(descriptor_range);
+                        cursor = range_end;
+                    }
+                    VulkanRootParameterKind::Table(ranges)
+                }
+                1 => {
+                    let count = u32_at(cursor + 16)?;
+                    anyhow::ensure!(count <= 64, "root parameter has too many 32-bit constants");
+                    let push_offset_dwords = push_constant_dwords;
+                    push_constant_dwords = push_constant_dwords
+                        .checked_add(count)
+                        .ok_or_else(|| anyhow::anyhow!("root constants size overflow"))?;
+                    anyhow::ensure!(
+                        push_constant_dwords <= 64,
+                        "root signature exceeds D3D12's 64-dword constant limit"
+                    );
+                    cursor = end;
+                    VulkanRootParameterKind::Constants {
+                        shader_register,
+                        register_space,
+                        count,
+                        push_offset_dwords,
+                    }
+                }
+                2 => {
+                    cursor = end;
+                    VulkanRootParameterKind::Cbv {
+                        shader_register,
+                        register_space,
+                    }
+                }
+                3 => {
+                    cursor = end;
+                    VulkanRootParameterKind::Srv {
+                        shader_register,
+                        register_space,
+                    }
+                }
+                4 => {
+                    cursor = end;
+                    VulkanRootParameterKind::Uav {
+                        shader_register,
+                        register_space,
+                    }
+                }
+                other => anyhow::bail!("unsupported root parameter kind {other}"),
+            };
+            parameters.push(VulkanRootParameter {
+                kind: parameter_kind,
+                visibility,
+            });
+        }
+        let sampler_bytes = sampler_count
+            .checked_mul(52)
+            .ok_or_else(|| anyhow::anyhow!("static sampler size overflow"))?;
+        anyhow::ensure!(
+            cursor
+                .checked_add(sampler_bytes)
+                .is_some_and(|end| end <= b.len()),
+            "truncated static samplers in root signature"
+        );
+        let mut static_samplers = Vec::with_capacity(sampler_count);
+        for sampler in b[cursor..cursor + sampler_bytes].chunks_exact(52) {
+            let word = |index: usize| {
+                u32::from_le_bytes(
+                    sampler[index * 4..index * 4 + 4]
+                        .try_into()
+                        .expect("four-byte static sampler field"),
+                )
+            };
+            static_samplers.push(VulkanStaticSampler {
+                filter: word(0),
+                address_u: word(1),
+                address_v: word(2),
+                address_w: word(3),
+                mip_lod_bias: word(4),
+                max_anisotropy: word(5),
+                comparison_func: word(6),
+                border_color: word(7),
+                min_lod: word(8),
+                max_lod: word(9),
+                shader_register: word(10),
+                register_space: word(11),
+                visibility: word(12),
+            });
+        }
+        Ok(VulkanRootInfo {
+            parameters,
+            static_samplers,
+            push_constant_dwords,
+            flags,
+        })
+    }
+
     pub(crate) fn deser(b: &[u8], iid: *const Iid, out: *mut *mut c_void) -> HRESULT {
-        if b.len() < 20 || &b[0..4] != b"VRS0" { return E_INVALIDARG; }
-        let u = |o: usize| u32::from_le_bytes(b[o..o+4].try_into().unwrap());
+        if b.len() < 20 || &b[0..4] != b"VRS0" {
+            return E_INVALIDARG;
+        }
+        let u = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
         let (ver, pc, sc, flags) = (u(4), u(8) as usize, u(12) as usize, u(16));
-        let (rs, mut cur, mut params, mut ranges) = (if ver >= 2 { 32 } else { 24 }, 20, Vec::with_capacity(pc), Vec::new());
+        let (rs, mut cur, mut params, mut ranges) = (
+            if ver >= 2 { 32 } else { 24 },
+            20,
+            Vec::with_capacity(pc),
+            Vec::new(),
+        );
         for _ in 0..pc {
-            if cur + 32 > b.len() { return E_INVALIDARG; }
-            let mut rp: RP = unsafe { std::ptr::read_unaligned(b.as_ptr().add(cur).cast()) }; cur += 32;
+            if cur + 32 > b.len() {
+                return E_INVALIDARG;
+            }
+            let mut rp: RP = unsafe { std::ptr::read_unaligned(b.as_ptr().add(cur).cast()) };
+            cur += 32;
             if rp.kind == 0 {
                 let len = (rp.pay[0] & 0xffff_ffff) as usize * rs;
-                if cur + len > b.len() { return E_INVALIDARG; }
-                let rv = b[cur..cur+len].to_vec(); cur += len;
+                if cur + len > b.len() {
+                    return E_INVALIDARG;
+                }
+                let rv = b[cur..cur + len].to_vec();
+                cur += len;
                 rp.pay[1] = if rv.is_empty() { 0 } else { rv.as_ptr() as u64 };
                 ranges.push(rv);
             }
             params.push(rp);
         }
-        if cur + sc * 52 > b.len() { return E_INVALIDARG; }
+        if cur + sc * 52 > b.len() {
+            return E_INVALIDARG;
+        }
         let samplers = b[cur..cur + sc * 52].to_vec();
         let d = Box::new(Deser {
             object: Object::new(&DESER_FNS),
@@ -759,13 +1307,23 @@ pub(super) mod native {
                 version: ver,
                 desc: Desc {
                     parameter_count: pc as u32,
-                    parameters: if params.is_empty() { std::ptr::null() } else { params.as_ptr().cast() },
+                    parameters: if params.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        params.as_ptr().cast()
+                    },
                     sampler_count: sc as u32,
-                    samplers: if samplers.is_empty() { std::ptr::null() } else { samplers.as_ptr().cast() },
+                    samplers: if samplers.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        samplers.as_ptr().cast()
+                    },
                     flags,
                 },
             },
-            params, ranges, samplers,
+            params,
+            ranges,
+            samplers,
         });
         unsafe { *out = Box::into_raw(d).cast() };
         S_OK

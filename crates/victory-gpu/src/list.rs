@@ -5,8 +5,9 @@
 //! lists keep the pointer and every limit at zero, so every command reaches
 //! the table as a call.
 //!
-//! Each list records onto a host command list as its methods are called
-//! (decision 0007); draw state lives in `crate::draw`. Methods not
+//! Windows lists record onto a host command list as their methods are called
+//! (decision 0007); Linux retains Vulkan-supported operations until queue
+//! submission. Draw state lives in `crate::draw` on Windows. Methods not
 //! written yet log once with their caller, so a run lists what to do next.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -138,6 +139,59 @@ struct List {
     thin: thin::Front,
 }
 
+#[cfg(not(windows))]
+struct VkResource(This);
+
+#[cfg(not(windows))]
+impl VkResource {
+    fn retain(this: This) -> Self {
+        object::add_ref(this);
+        Self(this)
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for VkResource {
+    fn drop(&mut self) {
+        object::release_interface(self.0);
+    }
+}
+
+#[cfg(not(windows))]
+struct VkIndexBuffer {
+    resource: VkResource,
+    offset: u64,
+    size: u32,
+    format: u32,
+}
+
+#[cfg(not(windows))]
+struct VkVertexBuffer {
+    resource: VkResource,
+    slot: u32,
+    offset: u64,
+    size: u32,
+    stride: u32,
+}
+
+#[cfg(not(windows))]
+struct VkPipelineRef(This);
+
+#[cfg(not(windows))]
+impl VkPipelineRef {
+    fn retain(this: This) -> Self {
+        object::add_ref(this);
+        Self(this)
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for VkPipelineRef {
+    fn drop(&mut self) {
+        object::release_interface(self.0);
+    }
+}
+
 /// One part of a title list cut at its waits: the waits the queue stands
 /// at, then the host list that runs once they are met.
 #[cfg(windows)]
@@ -151,7 +205,10 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
 #[cfg(windows)]
-pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+pub(crate) fn with_state(
+    this: This,
+    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
+) {
     let Some(list) = host_list(this) else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
@@ -174,7 +231,10 @@ pub(crate) fn tables_done(lists: &[This]) {
         // SAFETY: the title passes our lists.
         let list = unsafe { &*this.cast::<List>() };
         if list.earlier.is_empty() {
-            list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
+            list.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .tables_done();
         }
     }
 }
@@ -278,11 +338,21 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         return;
     }
-    for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+    for (
+        i,
+        Detached {
+            host,
+            _uploads,
+            _state,
+        },
+    ) in lists.into_iter().enumerate()
+    {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if !ran.contains(&i)
+            || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0
+        {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
@@ -333,14 +403,21 @@ fn cut(this: This, wait: ValueWait) {
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::warn!("no host list for the part after a wait: the wait moves to the part's start"));
+        ONCE.call_once(|| {
+            tracing::warn!(
+                "no host list for the part after a wait: the wait moves to the part's start"
+            )
+        });
         list.gate.push(wait);
         return;
     };
     current.close();
     static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
-        tracing::info!(parts = list.earlier.len() + 2, "a list is cut at a wait for a memory value");
+        tracing::info!(
+            parts = list.earlier.len() + 2,
+            "a list is cut at a wait for a memory value"
+        );
     }
     if let Some(done) = list.host.replace(fresh) {
         let waits = std::mem::replace(&mut list.gate, vec![wait]);
@@ -609,15 +686,17 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(not(windows))]
-        vk_state: std::sync::Mutex::new(state::VkListState { pipeline, ..Default::default() }),
+        vk_state: std::sync::Mutex::new(state::VkListState::for_pipeline(pipeline)),
         #[cfg(windows)]
-        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
-            Ok(list) => Some(list),
-            Err(e) => {
-                tracing::warn!(error = %e, "no host command list");
-                None
-            }
-        }),
+        host: crate::host::host()
+            .filter(|_| !thin)
+            .and_then(|h| match h.new_list() {
+                Ok(list) => Some(list),
+                Err(e) => {
+                    tracing::warn!(error = %e, "no host command list");
+                    None
+                }
+            }),
         #[cfg(windows)]
         state: {
             let mut state = crate::draw::State::default();
@@ -697,7 +776,17 @@ extern "win64" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT 
     });
     crate::pipeline::bound(pipeline);
     #[cfg(not(windows))]
-    state::with_vk(this, |s| s.pipeline = pipeline);
+    state::with_vk(this, |s| {
+        s.commands.clear();
+        s.pipeline = pipeline;
+        s.graphics_root = crate::pipeline::root_signature(pipeline);
+        s.compute_root = crate::pipeline::root_signature(pipeline);
+        s.graphics_constants = [[0; 64]; 32];
+        s.compute_constants = [[0; 64]; 32];
+        s.graphics_root_args_set = false;
+        s.compute_root_args_set = false;
+        s.descriptor_heaps_set = false;
+    });
     S_OK
 }
 
@@ -819,6 +908,12 @@ extern "win64" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u
             unsafe { list.list.barriers(host) };
         }
     }
+    #[cfg(not(windows))]
+    if count > 0 {
+        state::barrier(this);
+    }
+    #[cfg(not(windows))]
+    let _ = barriers;
     0
 }
 
@@ -885,28 +980,7 @@ extern "win64" fn copy_buffer_region(
     }
     #[cfg(not(windows))]
     {
-        let _ = this;
-        if len == 0 { return; }
-        if let (Some((d_ptr, d_sz)), Some((s_ptr, s_sz))) = (crate::resource::buffer_bytes(dst), crate::resource::buffer_bytes(src))
-            && dst_offset.saturating_add(len) <= d_sz
-            && src_offset.saturating_add(len) <= s_sz
-        {
-            let to = unsafe { d_ptr.add(dst_offset as usize) };
-            let from = unsafe { s_ptr.add(src_offset as usize) };
-            if len >= 4096 && (len as usize).is_multiple_of(4096) && (to as usize).is_multiple_of(4096) && (from as usize).is_multiple_of(4096)
-                && let Ok(vk) = crate::vulkan::context()
-                && let (Ok(sb), Ok(db)) = (
-                    vk.import_host_buffer(from.cast(), len, ash::vk::BufferUsageFlags::TRANSFER_SRC),
-                    vk.import_host_buffer(to.cast(), len, ash::vk::BufferUsageFlags::TRANSFER_DST),
-                )
-            {
-                let _ = vk.copy_buffer_sync(sb.buffer, db.buffer, len);
-                vk.destroy_host_buffer(sb);
-                vk.destroy_host_buffer(db);
-                return;
-            }
-            unsafe { std::ptr::copy_nonoverlapping(from, to, len as usize) };
-        }
+        state::copy_buffer(this, dst, dst_offset, src, src_offset, len);
     }
 }
 
@@ -919,7 +993,11 @@ fn unlike(dst: This, src: This) -> bool {
     if unlike {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
-            tracing::warn!(?dst, ?src, "copy between a stand-in target and title-format texels skipped")
+            tracing::warn!(
+                ?dst,
+                ?src,
+                "copy between a stand-in target and title-format texels skipped"
+            )
         });
     }
     unlike
@@ -953,7 +1031,8 @@ extern "win64" fn copy_resource(this: This, dst: This, src: This) {
             // Only the two state changes and the copy are left out: what
             // is noted of the textures stays as it was. After
             // triippywhale 6e502b3b.
-            let same = windows::core::Interface::as_raw(to) == windows::core::Interface::as_raw(from);
+            let same =
+                windows::core::Interface::as_raw(to) == windows::core::Interface::as_raw(from);
             // A source the title fills itself is uploaded first (upstream
             // PR #671): a copy read whatever the host texture held.
             if crate::texture::title_written(from) {
@@ -1047,13 +1126,17 @@ extern "win64" fn copy_texture_region(
             let made = read_back(list, dst, x, y, z, src, source_box);
             if n <= 16 || n.is_multiple_of(4096) || made.is_err() {
                 static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                if made.is_err() && REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 16 {
+                if made.is_err() && REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 16
+                {
                     return;
                 }
                 let source = crate::resource::host_resource(src.resource).map(|r| {
                     // SAFETY: a live resource.
                     let d = unsafe { r.GetDesc() };
-                    format!("{}x{} f{} mips {}", d.Width, d.Height, d.Format.0, d.MipLevels)
+                    format!(
+                        "{}x{} f{} mips {}",
+                        d.Width, d.Height, d.Format.0, d.MipLevels
+                    )
                 });
                 tracing::info!(
                     copies = n,
@@ -1142,14 +1225,23 @@ extern "win64" fn copy_texture_region(
         // with other textures' bytes wherever nothing was baked, runs n01 and
         // textures-1.)
         static OVER: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-        let over = *OVER.get_or_init(|| match std::env::var("VICTORY_COPY_OVER_TITLE").as_deref() {
-            Ok("0") => 0,
-            Ok("title") => 1,
-            _ => 2,
-        });
-        if over != 0 && crate::texture::title_written(to) && !crate::texture::host_wrote(dst.resource as usize) {
+        let over =
+            *OVER.get_or_init(
+                || match std::env::var("VICTORY_COPY_OVER_TITLE").as_deref() {
+                    Ok("0") => 0,
+                    Ok("title") => 1,
+                    _ => 2,
+                },
+            );
+        if over != 0
+            && crate::texture::title_written(to)
+            && !crate::texture::host_wrote(dst.resource as usize)
+        {
             // One a list uploaded, or a draw sampled, holds the title's.
-            if over == 2 && !list.used(dst.resource as usize) && !crate::texture::is_staged(dst.resource) {
+            if over == 2
+                && !list.used(dst.resource as usize)
+                && !crate::texture::is_staged(dst.resource)
+            {
                 if let Some(host) = crate::host::host() {
                     ensure_state(list, dst.resource, COPY_DEST);
                     let _ = list.first_use(dst.resource as usize);
@@ -1245,10 +1337,12 @@ fn read_back(
         return Err("a destination corner other than the footprint's");
     }
     let host = crate::host::host().ok_or("no host")?;
-    let (footprint, [size, row, rows, pitch]) = dst.footprint.host_rows().ok_or("an unknown format")?;
+    let (footprint, [size, row, rows, pitch]) =
+        dst.footprint.host_rows().ok_or("an unknown format")?;
     // The title's buffer holds every row at its own pitch.
     let bytes = pitch * (rows - 1) + row;
-    let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
+    let data = buffer_range(dst.resource, dst.footprint.offset, bytes)
+        .ok_or("a destination outside its buffer")?;
     let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
     let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
     // As a texture source of any copy: what shaders wrote to a depth twin
@@ -1275,8 +1369,14 @@ fn read_back(
     // in `copy_texture_region`), naming a live texture and our buffer, which
     // the list keeps until it is reset; the box is the title's.
     unsafe {
-        list.list
-            .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
+        list.list.CopyTextureRegion(
+            (&raw const to).cast(),
+            0,
+            0,
+            0,
+            (&raw const from).cast(),
+            host_box,
+        )
     };
     list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
     Ok(())
@@ -1335,7 +1435,11 @@ extern "win64" fn resolve(
         // SAFETY: an open list and live textures; the region is inside both.
         unsafe {
             let (a, b) = (to.GetDesc(), from.GetDesc());
-            let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
+            let format = if crate::resource::stands_in(dst) {
+                a.Format
+            } else {
+                DXGI_FORMAT(format as i32)
+            };
             if (a.Width, a.Height) == (b.Width, b.Height) {
                 list.list
                     .ResolveSubresource(to, dst_sub, from, src_sub, format);
@@ -1368,10 +1472,10 @@ extern "win64" fn resolve(
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Rect {
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
+    pub(crate) left: i32,
+    pub(crate) top: i32,
+    pub(crate) right: i32,
+    pub(crate) bottom: i32,
 }
 
 extern "win64" fn clear_rtv(
@@ -1418,34 +1522,20 @@ extern "win64" fn clear_rtv(
     }
     #[cfg(not(windows))]
     {
-        let _ = this;
-        let (Some(record), Some(rgba)) = (crate::descriptor::rtv_record(handle), unsafe { color.as_ref() }) else { return; };
-        let Some((ptr, desc)) = crate::resource::texture_memory(record.resource) else { return; };
-        let px = [
-            (rgba[0].clamp(0.0, 1.0) * 255.0) as u8,
-            (rgba[1].clamp(0.0, 1.0) * 255.0) as u8,
-            (rgba[2].clamp(0.0, 1.0) * 255.0) as u8,
-            (rgba[3].clamp(0.0, 1.0) * 255.0) as u8,
-        ];
-        let (w, h) = (desc.width as usize, desc.height as usize);
-        if w == 0 || h == 0 { return; }
-        let dst = ptr.cast_mut().cast::<[u8; 4]>();
-        if count == 0 || rects.is_null() {
-            let total = w.saturating_mul(h);
-            unsafe { std::slice::from_raw_parts_mut(dst, total).fill(px) };
+        let (Some(record), Some(rgba)) = (crate::descriptor::rtv_record(handle), unsafe {
+            color.as_ref()
+        }) else {
+            return;
+        };
+        let rects: Vec<_> = if count == 0 || rects.is_null() {
+            Vec::new()
         } else {
-            let rs = unsafe { std::slice::from_raw_parts(rects, count as usize) };
-            for r in rs {
-                let x0 = (r.left.max(0) as usize).min(w);
-                let x1 = (r.right.max(0) as usize).min(w);
-                let y0 = (r.top.max(0) as usize).min(h);
-                let y1 = (r.bottom.max(0) as usize).min(h);
-                for y in y0..y1 {
-                    let row = unsafe { std::slice::from_raw_parts_mut(dst.add(y * w + x0), x1.saturating_sub(x0)) };
-                    row.fill(px);
-                }
-            }
-        }
+            unsafe { std::slice::from_raw_parts(rects, count as usize) }
+                .iter()
+                .map(|r| (r.left, r.top, r.right, r.bottom))
+                .collect()
+        };
+        state::clear_color(this, record.resource, *rgba, &rects);
     }
 }
 
@@ -1488,12 +1578,37 @@ extern "win64" fn clear_dsv(
         let dsv = host.dsv(texture, record.depth_desc().as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
-            list.list
-                .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
+            list.list.ClearDepthStencilView(
+                dsv,
+                D3D12_CLEAR_FLAGS(flags as i32 & 3),
+                depth,
+                stencil,
+                rects,
+            )
         };
     }
     #[cfg(not(windows))]
-    let _ = (this, handle, flags, depth, stencil, count, rects);
+    {
+        let Some(record) = crate::descriptor::dsv_record(handle) else {
+            return;
+        };
+        let rects: Vec<_> = if count == 0 || rects.is_null() {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(rects, count as usize) }
+                .iter()
+                .map(|r| (r.left, r.top, r.right, r.bottom))
+                .collect()
+        };
+        state::clear_depth(
+            this,
+            record.resource,
+            flags & 3,
+            depth,
+            u32::from(stencil),
+            &rects,
+        );
+    }
 }
 
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
@@ -1605,8 +1720,22 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
     #[cfg(windows)]
     with_state(this, |_, state| state.set_pipeline(pipeline));
     #[cfg(not(windows))]
-    let _ = this;
+    state::set_pipeline(this, pipeline);
 }
+
+#[cfg(not(windows))]
+extern "win64" fn set_compute_root_signature(this: This, root: This) {
+    state::compute_root_signature(this, root);
+}
+#[cfg(windows)]
+extern "win64" fn set_compute_root_signature(_: This, _: This) {}
+
+#[cfg(not(windows))]
+extern "win64" fn set_graphics_root_signature(this: This, root: This) {
+    state::graphics_root_signature(this, root);
+}
+#[cfg(windows)]
+extern "win64" fn set_graphics_root_signature(_: This, _: This) {}
 
 /// Pipeline syncs: waits for earlier work and cache flushes, at the top or
 /// bottom of the pipe `(flags, control, address, size)`. The host orders
@@ -1624,7 +1753,8 @@ extern "win64" fn sync(this: This, flags: u32, control: u32, address: u64, size:
             #[cfg(feature = "diagnostics")]
             {
                 // The shapes of the title's calls, each once.
-                static SEEN: std::sync::Mutex<Vec<(u32, u32, bool)>> = std::sync::Mutex::new(Vec::new());
+                static SEEN: std::sync::Mutex<Vec<(u32, u32, bool)>> =
+                    std::sync::Mutex::new(Vec::new());
                 let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
                 let shape = (flags, control, address == 0);
                 if seen.len() < 64 && !seen.contains(&shape) {
@@ -1640,7 +1770,8 @@ extern "win64" fn sync(this: This, flags: u32, control: u32, address: u64, size:
                 crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
             }
             // SAFETY: the same layout; no resource named.
-            let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+            let barrier =
+                unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
             // SAFETY: an open list.
             unsafe { list.list.barriers(&[barrier]) };
         }
@@ -1678,7 +1809,10 @@ impl Upload {
 /// `E_NOTIMPL` as a pointer).
 extern "win64" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut u8 {
     let align = usize::try_from(alignment).unwrap_or(0).max(16);
-    let Some(len) = usize::try_from(size).ok().and_then(|s| s.checked_add(align)) else {
+    let Some(len) = usize::try_from(size)
+        .ok()
+        .and_then(|s| s.checked_add(align))
+    else {
         return std::ptr::null_mut();
     };
     if this.is_null() || !align.is_power_of_two() {
@@ -1692,7 +1826,10 @@ extern "win64" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut
     let at = unsafe { start.add(start.align_offset(align)) };
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
-    uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
+    uploads
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(block);
     at
 }
 
@@ -1706,8 +1843,20 @@ extern "win64" fn ignored_state(_: This) {}
 #[cfg(windows)]
 mod state {
     use super::{This, with_state};
-    #[repr(C)] #[derive(Clone, Copy, Default)] pub(crate) struct VertexView { pub location: u64, pub size: u32, pub stride: u32 }
-    #[repr(C)] #[derive(Clone, Copy, Default)] pub(crate) struct IndexView { pub location: u64, pub size: u32, pub format: u32 }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub(crate) struct VertexView {
+        pub location: u64,
+        pub size: u32,
+        pub stride: u32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub(crate) struct IndexView {
+        pub location: u64,
+        pub size: u32,
+        pub format: u32,
+    }
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
@@ -1730,7 +1879,9 @@ mod state {
     ) {
         // (Through the draw state, which keeps them for the host list
         // that continues this one after a cut: `State::replay`.)
-        with_state(this, |list, s| s.set_viewports(list, items(viewports, count)));
+        with_state(this, |list, s| {
+            s.set_viewports(list, items(viewports, count))
+        });
     }
     pub(super) extern "win64" fn scissors(this: This, count: u32, rects: *const RECT) {
         with_state(this, |list, s| s.set_scissors(list, items(rects, count)));
@@ -1759,12 +1910,7 @@ mod state {
     pub(super) extern "win64" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
         with_state(this, |_, s| s.set_constants(true, slot, &[value], offset));
     }
-    pub(super) extern "win64" fn graphics_constant(
-        this: This,
-        slot: u32,
-        value: u32,
-        offset: u32,
-    ) {
+    pub(super) extern "win64" fn graphics_constant(this: This, slot: u32, value: u32, offset: u32) {
         with_state(this, |_, s| s.set_constants(false, slot, &[value], offset));
     }
     pub(super) extern "win64" fn compute_constants(
@@ -1894,13 +2040,34 @@ mod state {
 }
 
 #[cfg(not(windows))]
-mod state {
+pub(crate) mod state {
     use super::{List, Rect, This};
-    #[repr(C)] #[derive(Clone, Copy, Default)] pub(crate) struct VertexView { pub location: u64, pub size: u32, pub stride: u32 } #[repr(C)] #[derive(Clone, Copy, Default)] pub(crate) struct IndexView { pub location: u64, pub size: u32, pub format: u32 }
+    #[repr(C)]
     #[derive(Clone, Copy, Default)]
-    pub(crate) struct VkViewport { pub x: f32, pub y: f32, pub width: f32, pub height: f32, pub min_depth: f32, pub max_depth: f32 }
-    pub(crate) struct VkListState {
+    pub(crate) struct VertexView {
+        pub location: u64,
+        pub size: u32,
+        pub stride: u32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub(crate) struct IndexView {
+        pub location: u64,
+        pub size: u32,
+        pub format: u32,
+    }
+    #[derive(Clone, Copy, Default)]
+    pub(crate) struct VkViewport {
+        pub x: f32,
+        pub y: f32,
+        pub width: f32,
+        pub height: f32,
+        pub min_depth: f32,
+        pub max_depth: f32,
+    }
+    pub(super) struct VkListState {
         pub pipeline: This,
+        pub commands: Vec<VkCommand>,
         pub topology: u32,
         pub viewports: Vec<VkViewport>,
         pub scissors: Vec<Rect>,
@@ -1910,72 +2077,1413 @@ mod state {
         pub index_buffer: Option<IndexView>,
         pub graphics_views: [u64; 32],
         pub compute_views: [u64; 32],
-        pub graphics_constants: [u32; 64],
-        pub compute_constants: [u32; 64],
+        pub graphics_constants: [[u32; 64]; 32],
+        pub compute_constants: [[u32; 64]; 32],
+        pub graphics_root: Option<crate::root::RootRef>,
+        pub compute_root: Option<crate::root::RootRef>,
+        pub graphics_root_args_set: bool,
+        pub compute_root_args_set: bool,
+        pub descriptor_heaps_set: bool,
     }
-    impl Default for VkListState { fn default() -> Self { Self { pipeline: std::ptr::null(), topology: 0, viewports: Vec::new(), scissors: Vec::new(), render_targets: [0; 8], depth_target: 0, vertex_buffers: [None; 16], index_buffer: None, graphics_views: [0; 32], compute_views: [0; 32], graphics_constants: [0; 64], compute_constants: [0; 64] } } }
+    pub(super) enum VkCommand {
+        Barrier,
+        ClearColor {
+            resource: super::VkResource,
+            color: [f32; 4],
+            rects: Vec<(i32, i32, i32, i32)>,
+        },
+        ClearDepth {
+            resource: super::VkResource,
+            flags: u32,
+            depth: f32,
+            stencil: u32,
+            rects: Vec<(i32, i32, i32, i32)>,
+        },
+        Draw {
+            target: super::VkResource,
+            pipeline: super::VkPipelineRef,
+            count: u32,
+            instances: u32,
+            first: u32,
+            first_instance: u32,
+            base_vertex: i32,
+            index_buffer: Option<super::VkIndexBuffer>,
+            vertex_buffers: Vec<super::VkVertexBuffer>,
+            push_constants: Vec<u32>,
+            topology: u32,
+            viewport: Option<VkViewport>,
+            scissor: Option<Rect>,
+            root: Option<crate::root::RootRef>,
+            views: [u64; 32],
+        },
+        Dispatch {
+            pipeline: super::VkPipelineRef,
+            groups: [u32; 3],
+            push_constants: Vec<u32>,
+            root: Option<crate::root::RootRef>,
+            views: [u64; 32],
+        },
+        CopyBuffer {
+            dst: super::VkResource,
+            dst_offset: u64,
+            src: super::VkResource,
+            src_offset: u64,
+            len: u64,
+        },
+    }
+    impl Default for VkListState {
+        fn default() -> Self {
+            Self {
+                pipeline: std::ptr::null(),
+                commands: Vec::new(),
+                topology: 0,
+                viewports: Vec::new(),
+                scissors: Vec::new(),
+                render_targets: [0; 8],
+                depth_target: 0,
+                vertex_buffers: [None; 16],
+                index_buffer: None,
+                graphics_views: [0; 32],
+                compute_views: [0; 32],
+                graphics_constants: [[0; 64]; 32],
+                compute_constants: [[0; 64]; 32],
+                graphics_root: None,
+                compute_root: None,
+                graphics_root_args_set: false,
+                compute_root_args_set: false,
+                descriptor_heaps_set: false,
+            }
+        }
+    }
+    impl VkListState {
+        pub(super) fn for_pipeline(pipeline: This) -> Self {
+            Self {
+                pipeline,
+                graphics_root: crate::pipeline::root_signature(pipeline),
+                compute_root: crate::pipeline::root_signature(pipeline),
+                ..Default::default()
+            }
+        }
+    }
     pub(super) fn with_vk(this: This, f: impl FnOnce(&mut VkListState)) {
-        if this.is_null() { return; }
+        if this.is_null() {
+            return;
+        }
         let state = unsafe { &(*this.cast::<List>()).vk_state };
         f(&mut state.lock().unwrap_or_else(|e| e.into_inner()));
     }
+    pub(super) fn take_commands(this: This) -> Vec<VkCommand> {
+        if this.is_null() {
+            return Vec::new();
+        }
+        let state = unsafe { &(*this.cast::<List>()).vk_state };
+        std::mem::take(&mut state.lock().unwrap_or_else(|e| e.into_inner()).commands)
+    }
+    pub(super) fn set_pipeline(this: This, pipeline: This) {
+        with_vk(this, |state| {
+            state.pipeline = pipeline;
+            state.graphics_root = crate::pipeline::root_signature(pipeline);
+            state.compute_root = crate::pipeline::root_signature(pipeline);
+        });
+    }
+    pub(super) fn barrier(this: This) {
+        with_vk(this, |state| state.commands.push(VkCommand::Barrier));
+    }
+    fn record_draw(
+        state: &mut VkListState,
+        count: u32,
+        instances: u32,
+        first: u32,
+        first_instance: u32,
+        base_vertex: i32,
+        index_buffer: Option<IndexView>,
+    ) {
+        let target = state.render_targets[0];
+        let Some(record) = crate::descriptor::rtv_record(target) else {
+            tracing::warn!("dropping Vulkan draw without a valid RTV descriptor");
+            return;
+        };
+        if state.pipeline.is_null() {
+            tracing::warn!("dropping Vulkan draw without a pipeline state");
+            return;
+        }
+        let index_buffer = match index_buffer {
+            Some(view) => {
+                let Some((resource, offset)) =
+                    crate::resource::buffer_at_address(view.location, u64::from(view.size))
+                else {
+                    tracing::warn!(
+                        address = format_args!("{:#x}", view.location),
+                        "dropping indexed Vulkan draw with an unmapped index buffer"
+                    );
+                    return;
+                };
+                Some(super::VkIndexBuffer {
+                    resource: super::VkResource::retain(resource),
+                    offset,
+                    size: view.size,
+                    format: view.format,
+                })
+            }
+            None => None,
+        };
+        let input_layout = crate::pipeline::vulkan_input_layout(state.pipeline).unwrap_or_default();
+        let slots: std::collections::BTreeSet<u32> =
+            input_layout.iter().map(|element| element.slot).collect();
+        let mut vertex_buffers = Vec::with_capacity(slots.len());
+        for slot in slots {
+            let Some(view) = state.vertex_buffers.get(slot as usize).copied().flatten() else {
+                tracing::warn!(
+                    slot,
+                    "dropping Vulkan draw without a required vertex buffer"
+                );
+                return;
+            };
+            if view.size == 0 || view.stride == 0 {
+                tracing::warn!(
+                    slot,
+                    "dropping Vulkan draw with an empty vertex-buffer view"
+                );
+                return;
+            }
+            let Some((resource, offset)) =
+                crate::resource::buffer_at_address(view.location, u64::from(view.size))
+            else {
+                tracing::warn!(
+                    slot,
+                    address = format_args!("{:#x}", view.location),
+                    "dropping Vulkan draw with an unmapped vertex buffer"
+                );
+                return;
+            };
+            vertex_buffers.push(super::VkVertexBuffer {
+                resource: super::VkResource::retain(resource),
+                slot,
+                offset,
+                size: view.size,
+                stride: view.stride,
+            });
+        }
+        let push_constants = match crate::root::pack_vulkan_constants(
+            state.graphics_root.as_ref(),
+            &state.graphics_constants,
+        ) {
+            Ok(constants) => constants,
+            Err(error) => {
+                tracing::error!(%error, "cannot pack D3D12 graphics root constants");
+                return;
+            }
+        };
+        state.commands.push(VkCommand::Draw {
+            target: super::VkResource::retain(record.resource),
+            pipeline: super::VkPipelineRef::retain(state.pipeline),
+            count,
+            instances,
+            first,
+            first_instance,
+            base_vertex,
+            index_buffer,
+            vertex_buffers,
+            push_constants,
+            topology: state.topology,
+            viewport: state.viewports.first().copied(),
+            scissor: state.scissors.first().copied(),
+            root: state.graphics_root.clone(),
+            views: state.graphics_views,
+        });
+    }
+    pub(super) fn clear_color(
+        this: This,
+        resource: This,
+        color: [f32; 4],
+        rects: &[(i32, i32, i32, i32)],
+    ) {
+        if this.is_null() || resource.is_null() {
+            return;
+        }
+        with_vk(this, |state| {
+            state.commands.push(VkCommand::ClearColor {
+                resource: super::VkResource::retain(resource),
+                color,
+                rects: rects.to_vec(),
+            });
+        });
+    }
+    pub(super) fn clear_depth(
+        this: This,
+        resource: This,
+        flags: u32,
+        depth: f32,
+        stencil: u32,
+        rects: &[(i32, i32, i32, i32)],
+    ) {
+        if this.is_null() || resource.is_null() {
+            return;
+        }
+        with_vk(this, |state| {
+            state.commands.push(VkCommand::ClearDepth {
+                resource: super::VkResource::retain(resource),
+                flags,
+                depth,
+                stencil,
+                rects: rects.to_vec(),
+            });
+        });
+    }
+    pub(super) fn copy_buffer(
+        this: This,
+        dst: This,
+        dst_offset: u64,
+        src: This,
+        src_offset: u64,
+        len: u64,
+    ) {
+        if this.is_null() || len == 0 {
+            return;
+        }
+        let valid_range = |resource: This, offset: u64| {
+            crate::resource::buffer_bytes(resource)
+                .is_some_and(|(_, size)| offset.checked_add(len).is_some_and(|end| end <= size))
+        };
+        if !valid_range(dst, dst_offset) || !valid_range(src, src_offset) {
+            tracing::warn!(
+                dst_offset,
+                src_offset,
+                len,
+                "invalid D3D12 buffer copy range"
+            );
+            return;
+        }
+        with_vk(this, |state| {
+            state.commands.push(VkCommand::CopyBuffer {
+                dst: super::VkResource::retain(dst),
+                dst_offset,
+                src: super::VkResource::retain(src),
+                src_offset,
+                len,
+            });
+        });
+    }
     fn items<'a, T>(items: *const T, count: u32) -> &'a [T] {
-        if items.is_null() || count == 0 { return &[]; }
+        if items.is_null() || count == 0 {
+            return &[];
+        }
         unsafe { std::slice::from_raw_parts(items, count as usize) }
     }
-    pub(super) extern "win64" fn topology(this: This, t: u32) { with_vk(this, |s| s.topology = t); }
-    pub(super) extern "win64" fn viewports(this: This, count: u32, vps: *const VkViewport) { with_vk(this, |s| s.viewports = items(vps, count).to_vec()); }
-    pub(super) extern "win64" fn scissors(this: This, count: u32, rs: *const Rect) { with_vk(this, |s| s.scissors = items(rs, count).to_vec()); }
-    pub(super) extern "win64" fn targets(this: This, count: u32, handles: *const u64, one_range: u32, depth: *const u64) {
+    pub(super) extern "win64" fn topology(this: This, t: u32) {
+        with_vk(this, |s| s.topology = t);
+    }
+    pub(super) extern "win64" fn viewports(this: This, count: u32, vps: *const VkViewport) {
+        with_vk(this, |s| s.viewports = items(vps, count).to_vec());
+    }
+    pub(super) extern "win64" fn scissors(this: This, count: u32, rs: *const Rect) {
+        with_vk(this, |s| s.scissors = items(rs, count).to_vec());
+    }
+    pub(super) extern "win64" fn targets(
+        this: This,
+        count: u32,
+        handles: *const u64,
+        one_range: u32,
+        depth: *const u64,
+    ) {
         with_vk(this, |s| {
             s.render_targets = [0; 8];
             let n = (count as usize).min(8);
             if !handles.is_null() && n > 0 {
-                if one_range != 0 { let base = unsafe { *handles }; for i in 0..n { s.render_targets[i] = base + (i as u64) * 128; } }
-                else { for (i, &h) in items(handles, n as u32).iter().enumerate() { s.render_targets[i] = h; } }
+                if one_range != 0 {
+                    let base = unsafe { *handles };
+                    for i in 0..n {
+                        s.render_targets[i] = base + (i as u64) * 128;
+                    }
+                } else {
+                    for (i, &h) in items(handles, n as u32).iter().enumerate() {
+                        s.render_targets[i] = h;
+                    }
+                }
             }
-            s.depth_target = if depth.is_null() { 0 } else { unsafe { *depth } };
+            s.depth_target = if depth.is_null() {
+                0
+            } else {
+                unsafe { *depth }
+            };
         });
     }
-    pub(super) extern "win64" fn vertex_buffers(this: This, start: u32, count: u32, views: *const VertexView) {
+    pub(super) extern "win64" fn vertex_buffers(
+        this: This,
+        start: u32,
+        count: u32,
+        views: *const VertexView,
+    ) {
         with_vk(this, |s| {
             let n = (count as usize).min(16usize.saturating_sub(start as usize));
-            if views.is_null() { for i in 0..n { s.vertex_buffers[start as usize + i] = None; } }
-            else { for (i, &v) in items(views, n as u32).iter().enumerate() { s.vertex_buffers[start as usize + i] = Some(v); } }
+            if views.is_null() {
+                for i in 0..n {
+                    s.vertex_buffers[start as usize + i] = None;
+                }
+            } else {
+                for (i, &v) in items(views, n as u32).iter().enumerate() {
+                    s.vertex_buffers[start as usize + i] = Some(v);
+                }
+            }
         });
     }
-    pub(super) extern "win64" fn index_buffer(this: This, view: *const IndexView) { with_vk(this, |s| s.index_buffer = unsafe { view.as_ref().copied() }); }
-    pub(super) extern "win64" fn graphics_view(this: This, slot: u32, addr: u64) { with_vk(this, |s| if (slot as usize) < 32 { s.graphics_views[slot as usize] = addr; }); }
-    pub(super) extern "win64" fn compute_view(this: This, slot: u32, addr: u64) { with_vk(this, |s| if (slot as usize) < 32 { s.compute_views[slot as usize] = addr; }); }
-    pub(super) extern "win64" fn graphics_constant(this: This, slot: u32, val: u32, off: u32) { with_vk(this, |s| if ((slot + off) as usize) < 64 { s.graphics_constants[(slot + off) as usize] = val; }); }
-    pub(super) extern "win64" fn compute_constant(this: This, slot: u32, val: u32, off: u32) { with_vk(this, |s| if ((slot + off) as usize) < 64 { s.compute_constants[(slot + off) as usize] = val; }); }
-    pub(super) extern "win64" fn graphics_constants(this: This, slot: u32, count: u32, vals: *const u32, off: u32) {
-        with_vk(this, |s| for (i, &v) in items(vals, count).iter().enumerate() { let idx = (slot + off) as usize + i; if idx < 64 { s.graphics_constants[idx] = v; } });
+    pub(super) extern "win64" fn index_buffer(this: This, view: *const IndexView) {
+        with_vk(this, |s| s.index_buffer = unsafe { view.as_ref().copied() });
     }
-    pub(super) extern "win64" fn compute_constants(this: This, slot: u32, count: u32, vals: *const u32, off: u32) {
-        with_vk(this, |s| for (i, &v) in items(vals, count).iter().enumerate() { let idx = (slot + off) as usize + i; if idx < 64 { s.compute_constants[idx] = v; } });
+    pub(super) extern "win64" fn graphics_view(this: This, slot: u32, addr: u64) {
+        with_vk(this, |s| {
+            s.graphics_root_args_set = true;
+            if (slot as usize) < 32 {
+                s.graphics_views[slot as usize] = addr;
+            }
+        });
     }
-    pub(super) extern "win64" fn draw(this: This, verts: u32, insts: u32, first: u32, first_inst: u32) {
-        super::count_draw(); with_vk(this, |s| { let _ = (s.pipeline, verts, insts, first, first_inst); });
+    pub(super) extern "win64" fn compute_view(this: This, slot: u32, addr: u64) {
+        with_vk(this, |s| {
+            s.compute_root_args_set = true;
+            if (slot as usize) < 32 {
+                s.compute_views[slot as usize] = addr;
+            }
+        });
     }
-    pub(super) extern "win64" fn draw_indexed(this: This, idxs: u32, insts: u32, first: u32, base: i32, first_inst: u32) {
-        super::count_draw(); with_vk(this, |s| { let _ = (s.pipeline, idxs, insts, first, base, first_inst); });
+    pub(super) extern "win64" fn graphics_root_signature(this: This, root: This) {
+        with_vk(this, |s| {
+            s.graphics_root = crate::root::RootRef::retain(root);
+            s.graphics_constants = [[0; 64]; 32];
+            s.graphics_root_args_set = false;
+        });
+    }
+    pub(super) extern "win64" fn compute_root_signature(this: This, root: This) {
+        with_vk(this, |s| {
+            s.compute_root = crate::root::RootRef::retain(root);
+            s.compute_constants = [[0; 64]; 32];
+            s.compute_root_args_set = false;
+        });
+    }
+    pub(super) extern "win64" fn graphics_constant(this: This, slot: u32, val: u32, off: u32) {
+        with_vk(this, |s| {
+            if let Some(value) = s.graphics_constants.get_mut(slot as usize)
+                && let Some(value) = value.get_mut(off as usize)
+            {
+                *value = val;
+            }
+        });
+    }
+    pub(super) extern "win64" fn compute_constant(this: This, slot: u32, val: u32, off: u32) {
+        with_vk(this, |s| {
+            if let Some(value) = s.compute_constants.get_mut(slot as usize)
+                && let Some(value) = value.get_mut(off as usize)
+            {
+                *value = val;
+            }
+        });
+    }
+    pub(super) extern "win64" fn graphics_constants(
+        this: This,
+        slot: u32,
+        count: u32,
+        vals: *const u32,
+        off: u32,
+    ) {
+        with_vk(this, |s| {
+            let Some(values) = s.graphics_constants.get_mut(slot as usize) else {
+                return;
+            };
+            for (i, &v) in items(vals, count).iter().enumerate() {
+                let Some(value) = values.get_mut(off as usize + i) else {
+                    break;
+                };
+                *value = v;
+            }
+        });
+    }
+    pub(super) extern "win64" fn compute_constants(
+        this: This,
+        slot: u32,
+        count: u32,
+        vals: *const u32,
+        off: u32,
+    ) {
+        with_vk(this, |s| {
+            let Some(values) = s.compute_constants.get_mut(slot as usize) else {
+                return;
+            };
+            for (i, &v) in items(vals, count).iter().enumerate() {
+                let Some(value) = values.get_mut(off as usize + i) else {
+                    break;
+                };
+                *value = v;
+            }
+        });
+    }
+    pub(super) extern "win64" fn draw(
+        this: This,
+        verts: u32,
+        insts: u32,
+        first: u32,
+        first_inst: u32,
+    ) {
+        super::count_draw();
+        with_vk(this, |s| {
+            record_draw(s, verts, insts, first, first_inst, 0, None);
+        });
+    }
+    pub(super) extern "win64" fn draw_indexed(
+        this: This,
+        idxs: u32,
+        insts: u32,
+        first: u32,
+        base: i32,
+        first_inst: u32,
+    ) {
+        super::count_draw();
+        with_vk(this, |s| {
+            let index_buffer = s.index_buffer;
+            record_draw(s, idxs, insts, first, first_inst, base, index_buffer);
+        });
     }
     pub(super) extern "win64" fn dispatch(this: This, x: u32, y: u32, z: u32) {
-        super::count_dispatch(); with_vk(this, |s| { let _ = (s.pipeline, x, y, z); });
+        super::count_dispatch();
+        with_vk(this, |s| {
+            if s.pipeline.is_null() || x == 0 || y == 0 || z == 0 {
+                return;
+            }
+            let push_constants = match crate::root::pack_vulkan_constants(
+                s.compute_root.as_ref(),
+                &s.compute_constants,
+            ) {
+                Ok(constants) => constants,
+                Err(error) => {
+                    tracing::error!(%error, "cannot pack D3D12 compute root constants");
+                    return;
+                }
+            };
+            s.commands.push(VkCommand::Dispatch {
+                pipeline: super::VkPipelineRef::retain(s.pipeline),
+                groups: [x, y, z],
+                push_constants,
+                root: s.compute_root.clone(),
+                views: s.compute_views,
+            });
+        });
     }
-    pub(super) extern "win64" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) { super::count_draw(); let _ = (this, x, y, z); }
-    pub(super) extern "win64" fn dispatch_mesh_x(this: This, x: u32, _f: u64, _ind: u64, _p: u64) { super::count_draw(); let _ = (this, x); }
+    pub(super) extern "win64" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
+        super::count_draw();
+        if x > 0 && y > 0 && z > 0 {
+            super::warn_vulkan_draw();
+        }
+        let _ = (this, x, y, z);
+    }
+    pub(super) extern "win64" fn dispatch_mesh_x(this: This, x: u32, _f: u64, _ind: u64, _p: u64) {
+        super::count_draw();
+        if x > 0 {
+            super::warn_vulkan_draw();
+        }
+        let _ = (this, x);
+    }
     pub(super) use super::ignored_state as blend_factor;
-    pub(super) use super::ignored_state as compute_table;
-    pub(super) use super::ignored_state as graphics_table;
-    pub(super) use super::ignored_state as heaps;
+    pub(super) extern "win64" fn compute_table(this: This, slot: u32, _handle: u64) {
+        with_vk(this, |s| {
+            if (slot as usize) < 32 {
+                s.compute_root_args_set = true;
+                s.compute_views[slot as usize] = _handle;
+            }
+        });
+    }
+    pub(super) extern "win64" fn graphics_table(this: This, slot: u32, handle: u64) {
+        with_vk(this, |s| {
+            if (slot as usize) < 32 {
+                s.graphics_root_args_set = true;
+                s.graphics_views[slot as usize] = handle;
+            }
+        });
+    }
+    pub(super) extern "win64" fn heaps(this: This, count: u32, _heaps: *const This) {
+        with_vk(this, |s| s.descriptor_heaps_set = count > 0);
+    }
     pub(super) use super::ignored_state as stencil_ref;
     pub(super) use super::ignored_state as depth_bounds;
 }
 
+#[cfg(not(windows))]
+#[derive(Clone, Copy)]
+struct VkCopyPlan {
+    src: *mut u8,
+    src_size: u64,
+    src_offset: u64,
+    dst: *mut u8,
+    dst_size: u64,
+    dst_offset: u64,
+    len: u64,
+}
+
+#[cfg(not(windows))]
+struct VkImportedBuffer {
+    buffer: crate::vulkan::memory::HostBuffer,
+    writes: Vec<(u64, u64)>,
+}
+
+#[cfg(not(windows))]
+fn overlapping(src: *mut u8, src_offset: u64, dst: *mut u8, dst_offset: u64, len: u64) -> bool {
+    let src_start = (src as usize).saturating_add(src_offset as usize);
+    let dst_start = (dst as usize).saturating_add(dst_offset as usize);
+    let src_end = src_start.saturating_add(len as usize);
+    let dst_end = dst_start.saturating_add(len as usize);
+    src_start < dst_end && dst_start < src_end
+}
+
+#[cfg(not(windows))]
+fn cpu_copy_plans(plans: &[VkCopyPlan]) {
+    for plan in plans {
+        // SAFETY: the ranges were validated when the D3D12 calls were
+        // recorded, and retained resources keep their backing memory alive.
+        unsafe {
+            std::ptr::copy(
+                plan.src.add(plan.src_offset as usize),
+                plan.dst.add(plan.dst_offset as usize),
+                plan.len as usize,
+            );
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn run_vk_copy_plans(plans: &[VkCopyPlan]) -> anyhow::Result<bool> {
+    use anyhow::Context;
+    use ash::vk;
+    use std::collections::HashMap;
+
+    if plans.is_empty() {
+        return Ok(false);
+    }
+    if plans.iter().any(|plan| {
+        plan.src_offset % 4 != 0
+            || plan.dst_offset % 4 != 0
+            || plan.len % 4 != 0
+            || overlapping(
+                plan.src,
+                plan.src_offset,
+                plan.dst,
+                plan.dst_offset,
+                plan.len,
+            )
+    }) {
+        cpu_copy_plans(plans);
+        return Ok(false);
+    }
+
+    let Ok(vk) = crate::vulkan::context() else {
+        tracing::warn!("Vulkan device unavailable; executing recorded buffer copies on the CPU");
+        cpu_copy_plans(plans);
+        return Ok(false);
+    };
+
+    struct Use {
+        ptr: *mut u8,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        writes: Vec<(u64, u64)>,
+    }
+    let mut uses: HashMap<usize, Use> = HashMap::new();
+    for plan in plans {
+        let src = uses.entry(plan.src as usize).or_insert_with(|| Use {
+            ptr: plan.src,
+            size: plan.src_size,
+            usage: vk::BufferUsageFlags::empty(),
+            writes: Vec::new(),
+        });
+        src.size = src.size.max(plan.src_size);
+        src.usage |= vk::BufferUsageFlags::TRANSFER_SRC;
+
+        let dst = uses.entry(plan.dst as usize).or_insert_with(|| Use {
+            ptr: plan.dst,
+            size: plan.dst_size,
+            usage: vk::BufferUsageFlags::empty(),
+            writes: Vec::new(),
+        });
+        dst.size = dst.size.max(plan.dst_size);
+        dst.usage |= vk::BufferUsageFlags::TRANSFER_DST;
+        dst.writes.push((plan.dst_offset, plan.len));
+    }
+
+    let mut imported = HashMap::with_capacity(uses.len());
+    for (key, use_) in uses {
+        match vk.import_host_buffer(use_.ptr.cast(), use_.size, use_.usage) {
+            Ok(buffer) => {
+                imported.insert(
+                    key,
+                    VkImportedBuffer {
+                        buffer,
+                        writes: use_.writes,
+                    },
+                );
+            }
+            Err(error) => {
+                for (_, item) in imported.drain() {
+                    vk.destroy_host_buffer(item.buffer);
+                }
+                tracing::warn!(%error, "Vulkan buffer import failed; executing recorded copies on the CPU");
+                cpu_copy_plans(plans);
+                return Ok(false);
+            }
+        }
+    }
+
+    let copies: Vec<_> = plans
+        .iter()
+        .map(|plan| {
+            (
+                imported[&(plan.src as usize)].buffer.buffer,
+                imported[&(plan.dst as usize)].buffer.buffer,
+                plan.src_offset,
+                plan.dst_offset,
+                plan.len,
+            )
+        })
+        .collect();
+    if let Err(error) = vk.copy_buffer_regions_sync(&copies) {
+        for (_, item) in imported.drain() {
+            vk.destroy_host_buffer(item.buffer);
+        }
+        return Err(error.context("submitting recorded Vulkan buffer copies"));
+    }
+
+    let readback_result = imported.values().try_for_each(|item| {
+        vk.readback_host_buffer(&item.buffer, &item.writes)
+            .context("reading back D3D12 buffer copy results")
+    });
+    if let Err(error) = readback_result {
+        for (_, item) in imported.drain() {
+            vk.destroy_host_buffer(item.buffer);
+        }
+        return Err(error);
+    }
+    for (_, item) in imported {
+        vk.destroy_host_buffer(item.buffer);
+    }
+    Ok(true)
+}
+
+/// Takes each list's recorded Vulkan-compatible work and submits it in
+/// queue order. `run_one_shot` waits for the Vulkan fence before returning,
+/// so a following D3D12 queue signal reflects GPU completion.
+#[cfg(not(windows))]
+pub(crate) fn execute_vk(lists: &[This]) -> bool {
+    let mut plans = Vec::new();
+    let mut submitted = false;
+    for &this in lists {
+        for command in state::take_commands(this) {
+            match command {
+                state::VkCommand::Barrier => {
+                    match run_vk_copy_plans(&plans) {
+                        Ok(did_submit) => submitted |= did_submit,
+                        Err(error) => {
+                            tracing::error!(%error, "recorded Vulkan command-list work failed");
+                            return false;
+                        }
+                    }
+                    plans.clear();
+                    match run_vk_barrier() {
+                        Ok(did_submit) => submitted |= did_submit,
+                        Err(error) => {
+                            tracing::error!(%error, "recorded Vulkan barrier failed");
+                            return false;
+                        }
+                    }
+                }
+                state::VkCommand::ClearColor {
+                    resource,
+                    color,
+                    rects,
+                } => {
+                    if let Err(error) = run_vk_copy_plans(&plans) {
+                        tracing::error!(%error, "recorded Vulkan command-list work failed");
+                        return false;
+                    }
+                    plans.clear();
+                    match run_vk_clear(resource.0, color, &rects) {
+                        Ok(()) => submitted = true,
+                        Err(error) => {
+                            tracing::error!(%error, "recorded Vulkan render-target clear failed");
+                            return false;
+                        }
+                    }
+                }
+                state::VkCommand::ClearDepth {
+                    resource,
+                    flags,
+                    depth,
+                    stencil,
+                    rects,
+                } => {
+                    if let Err(error) = run_vk_copy_plans(&plans) {
+                        tracing::error!(%error, "recorded Vulkan command-list work failed");
+                        return false;
+                    }
+                    plans.clear();
+                    match run_vk_clear_depth(resource.0, flags, depth, stencil, &rects) {
+                        Ok(()) => submitted = true,
+                        Err(error) => {
+                            tracing::error!(%error, "recorded Vulkan depth clear failed");
+                            return false;
+                        }
+                    }
+                }
+                state::VkCommand::Draw {
+                    target,
+                    pipeline,
+                    count,
+                    instances,
+                    first,
+                    first_instance,
+                    base_vertex,
+                    index_buffer,
+                    vertex_buffers,
+                    push_constants,
+                    topology,
+                    viewport,
+                    scissor,
+                    root,
+                    views,
+                } => {
+                    if let Err(error) = run_vk_copy_plans(&plans) {
+                        tracing::error!(%error, "recorded Vulkan command-list work failed");
+                        return false;
+                    }
+                    plans.clear();
+                    match run_vk_draw(
+                        target.0,
+                        pipeline.0,
+                        count,
+                        instances,
+                        first,
+                        first_instance,
+                        base_vertex,
+                        index_buffer,
+                        vertex_buffers,
+                        push_constants,
+                        topology,
+                        viewport,
+                        scissor,
+                        root,
+                        views,
+                    ) {
+                        Ok(()) => submitted = true,
+                        Err(error) => {
+                            tracing::error!(%error, "recorded Vulkan draw failed");
+                            return false;
+                        }
+                    }
+                }
+                state::VkCommand::Dispatch {
+                    pipeline,
+                    groups,
+                    push_constants,
+                    root,
+                    views,
+                } => {
+                    if let Err(error) = run_vk_copy_plans(&plans) {
+                        tracing::error!(%error, "recorded Vulkan command-list work failed");
+                        return false;
+                    }
+                    plans.clear();
+                    match run_vk_dispatch(pipeline.0, groups, push_constants, root, views) {
+                        Ok(()) => submitted = true,
+                        Err(error) => {
+                            tracing::error!(%error, "recorded Vulkan compute dispatch failed");
+                            return false;
+                        }
+                    }
+                }
+                state::VkCommand::CopyBuffer {
+                    dst,
+                    dst_offset,
+                    src,
+                    src_offset,
+                    len,
+                } => {
+                    let (Some((dst_ptr, dst_size)), Some((src_ptr, src_size))) = (
+                        crate::resource::buffer_bytes(dst.0),
+                        crate::resource::buffer_bytes(src.0),
+                    ) else {
+                        tracing::warn!("recorded buffer copy references a non-buffer resource");
+                        continue;
+                    };
+                    plans.push(VkCopyPlan {
+                        src: src_ptr,
+                        src_size,
+                        src_offset,
+                        dst: dst_ptr,
+                        dst_size,
+                        dst_offset,
+                        len,
+                    });
+                }
+            }
+        }
+    }
+    match run_vk_copy_plans(&plans) {
+        Ok(did_submit) => submitted | did_submit,
+        Err(error) => {
+            tracing::error!(%error, "recorded Vulkan command-list work failed");
+            false
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct TemporaryVkBindings {
+    context: &'static crate::vulkan::VulkanContext,
+    buffers: Vec<crate::vulkan::memory::HostBuffer>,
+    samplers: Vec<ash::vk::Sampler>,
+    _resources: Vec<VkResource>,
+}
+
+#[cfg(not(windows))]
+impl TemporaryVkBindings {
+    fn new(context: &'static crate::vulkan::VulkanContext) -> Self {
+        Self {
+            context,
+            buffers: Vec::new(),
+            samplers: Vec::new(),
+            _resources: Vec::new(),
+        }
+    }
+
+    fn readback(&self) -> anyhow::Result<()> {
+        let mut first_error = None;
+        for buffer in &self.buffers {
+            if let Err(error) = self
+                .context
+                .readback_host_buffer(buffer, &[(0, buffer.size)])
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for TemporaryVkBindings {
+    fn drop(&mut self) {
+        for sampler in self.samplers.drain(..) {
+            unsafe { self.context.device.destroy_sampler(sampler, None) };
+        }
+        for buffer in self.buffers.drain(..) {
+            self.context.destroy_host_buffer(buffer);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn run_vk_draw(
+    target: This,
+    pipeline: This,
+    count: u32,
+    instances: u32,
+    first: u32,
+    first_instance: u32,
+    base_vertex: i32,
+    index_buffer: Option<VkIndexBuffer>,
+    vertex_buffers: Vec<VkVertexBuffer>,
+    push_constants: Vec<u32>,
+    topology: u32,
+    viewport: Option<state::VkViewport>,
+    scissor: Option<Rect>,
+    root: Option<crate::root::RootRef>,
+    root_views: [u64; 32],
+) -> anyhow::Result<()> {
+    anyhow::ensure!(count > 0 && instances > 0, "empty D3D12 draw");
+    let (vertex, pixel) = crate::pipeline::vulkan_shaders(pipeline)
+        .ok_or_else(|| anyhow::anyhow!("pipeline does not have translatable VS and PS"))?;
+    let descriptors: Vec<_> = vertex
+        .descriptors
+        .iter()
+        .chain(&pixel.descriptors)
+        .copied()
+        .collect();
+    let context = crate::vulkan::context()?;
+    let root_info = root
+        .as_ref()
+        .map(|root| crate::root::vulkan_info(root.this()))
+        .transpose()?;
+    let mut temporary = TemporaryVkBindings::new(context);
+    let mut descriptor_values = Vec::with_capacity(descriptors.len());
+    for descriptor in &descriptors {
+        let slot = descriptor.set as usize;
+        if descriptor.static_sampler {
+            let root_info = root_info
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("static sampler requires a root signature"))?;
+            let mut matching_samplers = root_info
+                .static_samplers
+                .iter()
+                .filter(|sampler| sampler.shader_register == descriptor.binding);
+            let sampler = matching_samplers.next().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "static sampler register {} is absent from the root signature",
+                    descriptor.binding
+                )
+            })?;
+            anyhow::ensure!(
+                matching_samplers.next().is_none(),
+                "static sampler register {} is ambiguous across register spaces",
+                descriptor.binding
+            );
+            let sampler = context.create_d3d12_sampler([
+                sampler.filter,
+                sampler.address_u,
+                sampler.address_v,
+                sampler.address_w,
+                sampler.mip_lod_bias,
+                sampler.max_anisotropy,
+                sampler.comparison_func,
+                sampler.border_color,
+                sampler.min_lod,
+                sampler.max_lod,
+                sampler.shader_register,
+                sampler.register_space,
+                sampler.visibility,
+            ])?;
+            temporary.samplers.push(sampler);
+            descriptor_values.push(crate::vulkan::shader::DescriptorValue::Image(
+                ash::vk::DescriptorImageInfo::default().sampler(sampler),
+            ));
+            continue;
+        }
+        anyhow::ensure!(
+            slot < root_views.len(),
+            "root slot {slot} exceeds D3D12 limit"
+        );
+        let root_parameter = root_info
+            .as_ref()
+            .and_then(|info| info.parameters.get(slot))
+            .ok_or_else(|| {
+                anyhow::anyhow!("shader descriptor refers to missing root slot {slot}")
+            })?;
+        let is_table = matches!(
+            &root_parameter.kind,
+            crate::root::VulkanRootParameterKind::Table(_)
+        );
+        let handle = if is_table {
+            let base = root_views[slot];
+            anyhow::ensure!(base != 0, "root descriptor table {slot} was not set");
+            let stride =
+                if descriptor.kind == victory_shader::emit::spirv::SpirvDescriptorKind::Sampler {
+                    16
+                } else {
+                    32
+                };
+            base.checked_add(u64::from(descriptor.binding) * stride)
+                .ok_or_else(|| anyhow::anyhow!("root descriptor handle overflow"))?
+        } else {
+            root_views[slot]
+        };
+        let view =
+            if is_table {
+                Some(crate::descriptor::view(handle).ok_or_else(|| {
+                    anyhow::anyhow!("missing D3D12 view at descriptor {handle:#x}")
+                })?)
+            } else {
+                None
+            };
+        use victory_shader::emit::spirv::SpirvDescriptorKind as Kind;
+        match descriptor.kind {
+            Kind::UniformBuffer | Kind::StorageBuffer => {
+                let (resource, pointer, size) = match view {
+                    Some(crate::descriptor::View::Constant(address, size)) => {
+                        resolve_vulkan_buffer_address(address, u64::from(size))?
+                    }
+                    Some(crate::descriptor::View::Shader(resource, _))
+                    | Some(crate::descriptor::View::Unordered(resource, _, _)) => {
+                        let resource = resource as This;
+                        let (pointer, size) = crate::resource::buffer_bytes(resource)
+                            .ok_or_else(|| anyhow::anyhow!("descriptor is not a buffer view"))?;
+                        (resource, pointer, size)
+                    }
+                    Some(_) => anyhow::bail!("descriptor kind is not a supported buffer view"),
+                    None => {
+                        anyhow::ensure!(handle != 0, "root buffer descriptor {slot} was not set");
+                        resolve_vulkan_buffer_address(handle, 0)?
+                    }
+                };
+                temporary._resources.push(VkResource::retain(resource));
+                let buffer = context.import_host_buffer(
+                    pointer.cast(),
+                    size,
+                    ash::vk::BufferUsageFlags::UNIFORM_BUFFER
+                        | ash::vk::BufferUsageFlags::STORAGE_BUFFER,
+                )?;
+                descriptor_values.push(crate::vulkan::shader::DescriptorValue::Buffer(
+                    ash::vk::DescriptorBufferInfo::default()
+                        .buffer(buffer.buffer)
+                        .offset(0)
+                        .range(size),
+                ));
+                temporary.buffers.push(buffer);
+            }
+            Kind::SampledImage2d | Kind::StorageImage2d => {
+                let resource = match view {
+                    Some(crate::descriptor::View::Shader(resource, _))
+                    | Some(crate::descriptor::View::Unordered(resource, _, _)) => resource as This,
+                    _ => anyhow::bail!("image descriptor does not reference a texture resource"),
+                };
+                temporary._resources.push(VkResource::retain(resource));
+                let image_info = crate::resource::with_vulkan_image(resource, |image, context| {
+                    if descriptor.kind == Kind::SampledImage2d {
+                        image.prepare_sampled(context)?;
+                    } else {
+                        image.prepare_storage(context)?;
+                    }
+                    Ok(ash::vk::DescriptorImageInfo::default()
+                        .image_view(image.view)
+                        .image_layout(image.layout))
+                })?
+                .ok_or_else(|| anyhow::anyhow!("descriptor texture has no Vulkan image"))?;
+                descriptor_values.push(crate::vulkan::shader::DescriptorValue::Image(image_info));
+            }
+            Kind::Sampler => {
+                let description = match view {
+                    Some(crate::descriptor::View::Sampler(description)) => description,
+                    _ => anyhow::bail!("sampler descriptor is missing a D3D12 sampler"),
+                };
+                let sampler = context.create_d3d12_sampler(description)?;
+                temporary.samplers.push(sampler);
+                descriptor_values.push(crate::vulkan::shader::DescriptorValue::Image(
+                    ash::vk::DescriptorImageInfo::default().sampler(sampler),
+                ));
+            }
+        }
+    }
+    let input_layout = crate::pipeline::vulkan_input_layout(pipeline)
+        .ok_or_else(|| anyhow::anyhow!("pipeline has no Vulkan input-layout metadata"))?;
+    let viewport = viewport.map(|v| ash::vk::Viewport {
+        x: v.x,
+        y: v.y,
+        width: v.width,
+        height: v.height,
+        min_depth: v.min_depth,
+        max_depth: v.max_depth,
+    });
+    let topology = match topology {
+        0 | 4 => ash::vk::PrimitiveTopology::TRIANGLE_LIST,
+        1 => ash::vk::PrimitiveTopology::POINT_LIST,
+        2 => ash::vk::PrimitiveTopology::LINE_LIST,
+        3 => ash::vk::PrimitiveTopology::LINE_STRIP,
+        5 => ash::vk::PrimitiveTopology::TRIANGLE_STRIP,
+        value => anyhow::bail!("unsupported D3D12 primitive topology {value}"),
+    };
+    let mut draw_scissor = None;
+    let rendered = crate::resource::with_vulkan_image(target, |image, context| {
+        if let Some(rect) = scissor {
+            let x0 = rect.left.clamp(0, image.width as i32);
+            let y0 = rect.top.clamp(0, image.height as i32);
+            let x1 = rect.right.clamp(0, image.width as i32);
+            let y1 = rect.bottom.clamp(0, image.height as i32);
+            if x1 <= x0 || y1 <= y0 {
+                return Ok(());
+            }
+            draw_scissor = Some(ash::vk::Rect2D {
+                offset: ash::vk::Offset2D { x: x0, y: y0 },
+                extent: ash::vk::Extent2D {
+                    width: (x1 - x0) as u32,
+                    height: (y1 - y0) as u32,
+                },
+            });
+        }
+        let index = index_buffer
+            .map(|view| {
+                let kind = match view.format {
+                    57 => ash::vk::IndexType::UINT16,
+                    42 => ash::vk::IndexType::UINT32,
+                    format => anyhow::bail!("unsupported D3D12 index format {format}"),
+                };
+                let (base, size) = crate::resource::buffer_bytes(view.resource.0)
+                    .ok_or_else(|| anyhow::anyhow!("index buffer resource was released"))?;
+                let end = view
+                    .offset
+                    .checked_add(u64::from(view.size))
+                    .ok_or_else(|| anyhow::anyhow!("index buffer range overflow"))?;
+                anyhow::ensure!(end <= size, "index buffer view exceeds its resource");
+                let ptr = unsafe { base.add(view.offset as usize) }.cast();
+                Ok((ptr, u64::from(view.size), kind))
+            })
+            .transpose()?;
+        let mut vertex_views = Vec::with_capacity(vertex_buffers.len());
+        for view in &vertex_buffers {
+            let (base, size) = crate::resource::buffer_bytes(view.resource.0)
+                .ok_or_else(|| anyhow::anyhow!("vertex buffer resource was released"))?;
+            let end = view
+                .offset
+                .checked_add(u64::from(view.size))
+                .ok_or_else(|| anyhow::anyhow!("vertex buffer range overflow"))?;
+            anyhow::ensure!(end <= size, "vertex buffer view exceeds its resource");
+            let ptr = unsafe { base.add(view.offset as usize) }.cast();
+            vertex_views.push((view.slot, ptr, u64::from(view.size), view.stride));
+        }
+        image.draw_spirv(
+            context,
+            &vertex.words,
+            &pixel.words,
+            &descriptors,
+            &descriptor_values,
+            topology,
+            count,
+            instances,
+            first,
+            first_instance,
+            base_vertex,
+            index,
+            &vertex_views,
+            &input_layout,
+            &push_constants,
+            viewport,
+            draw_scissor,
+        )
+    })?;
+    if rendered.is_some() {
+        temporary.readback()?;
+    }
+    anyhow::ensure!(rendered.is_some(), "D3D12 draw target is not a texture");
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn run_vk_dispatch(
+    pipeline: This,
+    groups: [u32; 3],
+    push_constants: Vec<u32>,
+    root: Option<crate::root::RootRef>,
+    views: [u64; 32],
+) -> anyhow::Result<()> {
+    let shader = crate::pipeline::vulkan_compute_shader(pipeline)
+        .ok_or_else(|| anyhow::anyhow!("pipeline does not have a translatable compute shader"))?;
+    let context = crate::vulkan::context()?;
+    let root_info = root
+        .as_ref()
+        .map(|root| crate::root::vulkan_info(root.this()))
+        .transpose()?;
+    let mut buffers = Vec::with_capacity(shader.descriptors.len());
+    let result = (|| {
+        let mut bindings = Vec::with_capacity(shader.descriptors.len());
+        let mut retained_resources = Vec::new();
+        for descriptor in &shader.descriptors {
+            let slot = descriptor.set as usize;
+            let root_parameter = root_info
+                .as_ref()
+                .and_then(|info| info.parameters.get(slot))
+                .ok_or_else(|| {
+                    anyhow::anyhow!("shader descriptor refers to missing root slot {slot}")
+                })?;
+            let handle = match &root_parameter.kind {
+                crate::root::VulkanRootParameterKind::Table(_) => {
+                    let base = views[slot];
+                    anyhow::ensure!(base != 0, "root descriptor table {slot} was not set");
+                    let stride = if descriptor.kind
+                        == victory_shader::emit::spirv::SpirvDescriptorKind::Sampler
+                    {
+                        16
+                    } else {
+                        32
+                    };
+                    base.checked_add(u64::from(descriptor.binding) * stride)
+                        .ok_or_else(|| anyhow::anyhow!("root descriptor handle overflow"))?
+                }
+                _ => views[slot],
+            };
+            let (resource, pointer, size) = if matches!(
+                &root_parameter.kind,
+                crate::root::VulkanRootParameterKind::Table(_)
+            ) {
+                let view = crate::descriptor::view(handle).ok_or_else(|| {
+                    anyhow::anyhow!("missing D3D12 view at descriptor {handle:#x}")
+                })?;
+                match view {
+                    crate::descriptor::View::Constant(address, size) => {
+                        resolve_vulkan_buffer_address(address, u64::from(size))?
+                    }
+                    crate::descriptor::View::Shader(resource, _)
+                    | crate::descriptor::View::Unordered(resource, _, _) => {
+                        let resource = resource as This;
+                        let (pointer, size) = crate::resource::buffer_bytes(resource)
+                            .ok_or_else(|| anyhow::anyhow!("descriptor is not a buffer view"))?;
+                        (resource, pointer, size)
+                    }
+                    _ => anyhow::bail!("descriptor kind is not a supported buffer view"),
+                }
+            } else {
+                anyhow::ensure!(handle != 0, "root buffer descriptor {slot} was not set");
+                resolve_vulkan_buffer_address(handle, 0)?
+            };
+            retained_resources.push(VkResource::retain(resource));
+            let buffer = context.import_host_buffer(
+                pointer.cast(),
+                size,
+                ash::vk::BufferUsageFlags::UNIFORM_BUFFER
+                    | ash::vk::BufferUsageFlags::STORAGE_BUFFER,
+            )?;
+            bindings.push(crate::vulkan::shader::BufferDescriptorBinding {
+                set: descriptor.set,
+                binding: descriptor.binding,
+                buffer: buffer.buffer,
+                offset: 0,
+                range: size,
+            });
+            buffers.push(buffer);
+        }
+        context.dispatch_compute_sync_with_buffer_descriptors(
+            &shader.words,
+            &shader.descriptors,
+            &bindings,
+            groups,
+            &push_constants,
+        )
+    })();
+    let mut readback_error = None;
+    for buffer in buffers {
+        if let Err(error) = context.readback_host_buffer(&buffer, &[(0, buffer.size)])
+            && readback_error.is_none()
+        {
+            readback_error = Some(error);
+        }
+        context.destroy_host_buffer(buffer);
+    }
+    match (result, readback_error) {
+        (Ok(()), Some(error)) => Err(error),
+        (Err(error), Some(readback_error)) => {
+            tracing::error!(%readback_error, "Vulkan compute buffer readback also failed");
+            Err(error)
+        }
+        (result, None) => result,
+    }
+}
+
+#[cfg(not(windows))]
+fn resolve_vulkan_buffer_address(
+    address: u64,
+    requested_size: u64,
+) -> anyhow::Result<(This, *mut u8, u64)> {
+    let (resource, offset) = crate::resource::buffer_at_address(address, 1)
+        .ok_or_else(|| anyhow::anyhow!("unmapped D3D12 buffer address {address:#x}"))?;
+    let (base, size) = crate::resource::buffer_bytes(resource)
+        .ok_or_else(|| anyhow::anyhow!("D3D12 address {address:#x} is not a buffer"))?;
+    let available = size
+        .checked_sub(offset)
+        .ok_or_else(|| anyhow::anyhow!("D3D12 buffer address exceeds its resource"))?;
+    let range = if requested_size == 0 {
+        available
+    } else {
+        requested_size.min(available)
+    };
+    anyhow::ensure!(range > 0, "D3D12 buffer descriptor has an empty range");
+    let pointer = unsafe { base.add(offset as usize) };
+    Ok((resource, pointer, range))
+}
+
+#[cfg(not(windows))]
+fn run_vk_clear(
+    resource: This,
+    color: [f32; 4],
+    rects: &[(i32, i32, i32, i32)],
+) -> anyhow::Result<()> {
+    let cleared = crate::resource::with_vulkan_image(resource, |image, context| {
+        let mut vk_rects = Vec::with_capacity(rects.len());
+        for &(left, top, right, bottom) in rects {
+            let x0 = left.clamp(0, image.width as i32);
+            let y0 = top.clamp(0, image.height as i32);
+            let x1 = right.clamp(0, image.width as i32);
+            let y1 = bottom.clamp(0, image.height as i32);
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            vk_rects.push(ash::vk::ClearRect {
+                rect: ash::vk::Rect2D {
+                    offset: ash::vk::Offset2D { x: x0, y: y0 },
+                    extent: ash::vk::Extent2D {
+                        width: (x1 - x0) as u32,
+                        height: (y1 - y0) as u32,
+                    },
+                },
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+        }
+        if !rects.is_empty() && vk_rects.is_empty() {
+            return Ok(());
+        }
+        image.clear_color(context, color, &vk_rects)
+    })?;
+    anyhow::ensure!(
+        cleared.is_some(),
+        "render-target clear references no texture"
+    );
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn run_vk_clear_depth(
+    resource: This,
+    flags: u32,
+    depth: f32,
+    stencil: u32,
+    rects: &[(i32, i32, i32, i32)],
+) -> anyhow::Result<()> {
+    let cleared = crate::resource::with_vulkan_image(resource, |image, context| {
+        let mut vk_rects = Vec::with_capacity(rects.len());
+        for &(left, top, right, bottom) in rects {
+            let x0 = left.clamp(0, image.width as i32);
+            let y0 = top.clamp(0, image.height as i32);
+            let x1 = right.clamp(0, image.width as i32);
+            let y1 = bottom.clamp(0, image.height as i32);
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            vk_rects.push(ash::vk::ClearRect {
+                rect: ash::vk::Rect2D {
+                    offset: ash::vk::Offset2D { x: x0, y: y0 },
+                    extent: ash::vk::Extent2D {
+                        width: (x1 - x0) as u32,
+                        height: (y1 - y0) as u32,
+                    },
+                },
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+        }
+        if !rects.is_empty() && vk_rects.is_empty() {
+            return Ok(());
+        }
+        image.clear_depth(context, depth, stencil, flags, &vk_rects)
+    })?;
+    anyhow::ensure!(cleared.is_some(), "depth clear references no texture");
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn run_vk_barrier() -> anyhow::Result<bool> {
+    let Ok(vk) = crate::vulkan::context() else {
+        return Ok(false);
+    };
+    vk.memory_barrier_sync()?;
+    Ok(true)
+}
+
 fn count_draw() {
     DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(not(windows))]
+fn warn_vulkan_draw() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| tracing::warn!("this D3D12 draw entrypoint is not lowered to Vulkan"));
+}
+
+#[cfg(not(windows))]
+fn warn_vulkan_dispatch() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| tracing::warn!("this D3D12 dispatch entrypoint is not lowered to Vulkan"));
 }
 
 /// Draws of the kinds the host does not run yet (indirect, mesh), and
@@ -1984,6 +3492,7 @@ fn count_draw() {
 #[cfg(not(windows))]
 extern "win64" fn draw(_: This) {
     count_draw();
+    warn_vulkan_draw();
 }
 
 /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
@@ -2017,7 +3526,11 @@ extern "win64" fn execute_indirect(
     {
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
-        let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+        let kind = if *kind == DISPATCH_SINGLE {
+            DISPATCH
+        } else {
+            *kind
+        };
         with_state(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
         });
@@ -2059,6 +3572,7 @@ fn count_dispatch() {
 #[cfg(not(windows))]
 extern "win64" fn dispatch(_: This) {
     count_dispatch();
+    warn_vulkan_dispatch();
 }
 static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2202,15 +3716,15 @@ pub(crate) fn unmet_waits(lists: &[This]) -> Vec<ValueWait> {
 pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
     let mut waits = VALUE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
     let mut by = vec![Vec::new(); lists.len()];
-    waits.retain(|&(list, wait)| {
-        match lists.iter().position(|&l| l as usize == list) {
+    waits.retain(
+        |&(list, wait)| match lists.iter().position(|&l| l as usize == list) {
             Some(i) => {
                 by[i].push(wait);
                 false
             }
             None => true,
-        }
-    });
+        },
+    );
     by
 }
 
@@ -2280,7 +3794,8 @@ extern "win64" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         with_state(this, |_, state| state.synced());
         // SAFETY: the same layout; no resource named.
-        let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+        let barrier =
+            unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         // SAFETY: an open list.
         unsafe { list.list.barriers(&[barrier]) };
     }
@@ -2386,56 +3901,56 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
 const METHODS: [(usize, *const ()); 52] = [
     (0, list_query as *const ()),
     (2, list_release as *const ()),
-    (7, object::parent_device as *const ()),      // 0x38
-    (8, list_type as *const ()),                  // 0x40
-    (9, close as *const ()),                      // 0x48
-    (10, reset as *const ()),                     // 0x50
-    (12, state::draw as *const ()),               // 0x60 instanced
-    (13, state::draw_indexed as *const ()),       // 0x68 indexed
-    (14, state::dispatch as *const ()),           // 0x70
-    (15, copy_buffer_region as *const ()),        // 0x78
-    (16, copy_texture_region as *const ()),       // 0x80
-    (17, copy_resource as *const ()),             // 0x88
-    (19, resolve as *const ()),                   // 0x98
-    (20, state::topology as *const ()),           // 0xa0
-    (21, state::viewports as *const ()),          // 0xa8
-    (22, state::scissors as *const ()),           // 0xb0
-    (23, state::blend_factor as *const ()),       // 0xb8
-    (24, state::stencil_ref as *const ()),        // 0xc0
-    (25, set_pipeline as *const ()),              // 0xc8
-    (26, barrier as *const ()),                   // 0xd0
-    (32, state::heaps as *const ()),              // 0x100
-    (33, ignored_state as *const ()),             // 0x108 compute root signature
-    (34, ignored_state as *const ()),             // 0x110 graphics root signature
-    (35, state::compute_table as *const ()),      // 0x118
-    (36, state::graphics_table as *const ()),     // 0x120
-    (37, state::compute_constant as *const ()),   // 0x128
-    (38, state::graphics_constant as *const ()),  // 0x130
-    (39, state::compute_constants as *const ()),  // 0x138
-    (40, state::graphics_constants as *const ()), // 0x140
-    (41, state::compute_view as *const ()),       // 0x148 CBV
-    (42, state::graphics_view as *const ()),      // 0x150 CBV
-    (43, state::compute_view as *const ()),       // 0x158 SRV
-    (44, state::graphics_view as *const ()),      // 0x160 SRV
-    (45, state::compute_view as *const ()),       // 0x168 UAV
-    (46, state::graphics_view as *const ()),      // 0x170 UAV
-    (47, state::index_buffer as *const ()),       // 0x178
-    (48, state::vertex_buffers as *const ()),     // 0x180
-    (50, state::targets as *const ()),            // 0x190
-    (51, clear_dsv as *const ()),                 // 0x198
-    (52, clear_rtv as *const ()),                 // 0x1a0
-    (59, execute_indirect as *const ()),          // 0x1d8 indirect
-    (60, copy_memory as *const ()),               // 0x1e0
-    (68, state::depth_bounds as *const ()),       // 0x220 depth bounds
-    (69, write32 as *const ()),                   // 0x228
-    (70, write64 as *const ()),                   // 0x230
-    (71, wait_value as *const ()),                // 0x238, 32 bits
-    (72, wait_value64 as *const ()),              // 0x240, 64 bits
-    (73, ignored_state as *const ()),             // 0x248 pixel shader depth order
-    (83, copy_texture_region_x as *const ()),     // 0x298
-    (84, copy_resource_x as *const ()),           // 0x2a0
-    (124, ignored_state as *const ()),            // 0x3e0 shading rate
-    (127, state::dispatch_mesh as *const ()),     // 0x3f8 mesh dispatch
+    (7, object::parent_device as *const ()),        // 0x38
+    (8, list_type as *const ()),                    // 0x40
+    (9, close as *const ()),                        // 0x48
+    (10, reset as *const ()),                       // 0x50
+    (12, state::draw as *const ()),                 // 0x60 instanced
+    (13, state::draw_indexed as *const ()),         // 0x68 indexed
+    (14, state::dispatch as *const ()),             // 0x70
+    (15, copy_buffer_region as *const ()),          // 0x78
+    (16, copy_texture_region as *const ()),         // 0x80
+    (17, copy_resource as *const ()),               // 0x88
+    (19, resolve as *const ()),                     // 0x98
+    (20, state::topology as *const ()),             // 0xa0
+    (21, state::viewports as *const ()),            // 0xa8
+    (22, state::scissors as *const ()),             // 0xb0
+    (23, state::blend_factor as *const ()),         // 0xb8
+    (24, state::stencil_ref as *const ()),          // 0xc0
+    (25, set_pipeline as *const ()),                // 0xc8
+    (26, barrier as *const ()),                     // 0xd0
+    (32, state::heaps as *const ()),                // 0x100
+    (33, set_compute_root_signature as *const ()),  // 0x108 compute root signature
+    (34, set_graphics_root_signature as *const ()), // 0x110 graphics root signature
+    (35, state::compute_table as *const ()),        // 0x118
+    (36, state::graphics_table as *const ()),       // 0x120
+    (37, state::compute_constant as *const ()),     // 0x128
+    (38, state::graphics_constant as *const ()),    // 0x130
+    (39, state::compute_constants as *const ()),    // 0x138
+    (40, state::graphics_constants as *const ()),   // 0x140
+    (41, state::compute_view as *const ()),         // 0x148 CBV
+    (42, state::graphics_view as *const ()),        // 0x150 CBV
+    (43, state::compute_view as *const ()),         // 0x158 SRV
+    (44, state::graphics_view as *const ()),        // 0x160 SRV
+    (45, state::compute_view as *const ()),         // 0x168 UAV
+    (46, state::graphics_view as *const ()),        // 0x170 UAV
+    (47, state::index_buffer as *const ()),         // 0x178
+    (48, state::vertex_buffers as *const ()),       // 0x180
+    (50, state::targets as *const ()),              // 0x190
+    (51, clear_dsv as *const ()),                   // 0x198
+    (52, clear_rtv as *const ()),                   // 0x1a0
+    (59, execute_indirect as *const ()),            // 0x1d8 indirect
+    (60, copy_memory as *const ()),                 // 0x1e0
+    (68, state::depth_bounds as *const ()),         // 0x220 depth bounds
+    (69, write32 as *const ()),                     // 0x228
+    (70, write64 as *const ()),                     // 0x230
+    (71, wait_value as *const ()),                  // 0x238, 32 bits
+    (72, wait_value64 as *const ()),                // 0x240, 64 bits
+    (73, ignored_state as *const ()),               // 0x248 pixel shader depth order
+    (83, copy_texture_region_x as *const ()),       // 0x298
+    (84, copy_resource_x as *const ()),             // 0x2a0
+    (124, ignored_state as *const ()),              // 0x3e0 shading rate
+    (127, state::dispatch_mesh as *const ()),       // 0x3f8 mesh dispatch
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.
 const MORE_METHODS: [(usize, *const ()); 9] = [
@@ -2509,6 +4024,91 @@ mod tests {
     use super::*;
     use crate::object::slot;
 
+    #[cfg(not(windows))]
+    #[test]
+    fn submitted_buffer_copy_is_deferred_and_executed_by_vulkan() {
+        let Ok(_) = crate::vulkan::context() else {
+            eprintln!("Skipping Vulkan command-list test: no Vulkan 1.3 device");
+            return;
+        };
+        let src = crate::resource::test_buffer(65536);
+        let dst = crate::resource::test_buffer(65536);
+        let (src_ptr, _) = crate::resource::buffer_bytes(src).unwrap();
+        let (dst_ptr, _) = crate::resource::buffer_bytes(dst).unwrap();
+        unsafe {
+            src_ptr.add(4).cast::<u32>().write_unaligned(0x1234_5678);
+            dst_ptr.add(12).cast::<u32>().write_unaligned(0);
+        }
+
+        let list = boxed(0, std::ptr::null(), false);
+        let list_ptr = (&*list as *const List).cast::<crate::object::Object>();
+        copy_buffer_region(list_ptr, dst, 12, src, 4, 4);
+        let uav_barrier = Barrier {
+            kind: 2,
+            flags: 0,
+            first: std::ptr::null(),
+            second: 0,
+            last: 0,
+        };
+        barrier(list_ptr, 1, &uav_barrier);
+        assert_eq!(unsafe { dst_ptr.add(12).cast::<u32>().read_unaligned() }, 0);
+
+        crate::queue::execute(std::ptr::null(), 1, &list_ptr);
+        assert_eq!(
+            unsafe { dst_ptr.add(12).cast::<u32>().read_unaligned() },
+            0x1234_5678
+        );
+        let mut fence = std::ptr::null();
+        assert_eq!(
+            crate::fence::create(
+                std::ptr::null(),
+                0,
+                0,
+                &crate::fence::FENCE_IIDS[0],
+                &mut fence,
+            ),
+            S_OK
+        );
+        assert_eq!(crate::queue::signal(std::ptr::null(), fence, 1), S_OK);
+        assert_eq!(crate::fence::completed(fence), 1);
+
+        drop(list);
+        assert_eq!(
+            slot::<extern "win64" fn(This) -> u32>(fence, 0x10)(fence),
+            0
+        );
+        for resource in [src, dst] {
+            assert_eq!(
+                slot::<extern "win64" fn(This) -> u32>(resource, 0x10)(resource),
+                0
+            );
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn vulkan_copy_reads_back_staging_memory_for_unaligned_host_buffers() {
+        let Ok(_) = crate::vulkan::context() else {
+            eprintln!("Skipping Vulkan staging test: no Vulkan 1.3 device");
+            return;
+        };
+        let mut src = vec![0u8; 64];
+        let mut dst = vec![0u8; 64];
+        src[8..16].copy_from_slice(&0xfeed_face_cafe_beefu64.to_ne_bytes());
+        let plan = VkCopyPlan {
+            src: src.as_mut_ptr(),
+            src_size: src.len() as u64,
+            src_offset: 8,
+            dst: dst.as_mut_ptr(),
+            dst_size: dst.len() as u64,
+            dst_offset: 24,
+            len: 8,
+        };
+
+        assert!(run_vk_copy_plans(&[plan]).expect("Vulkan staging copy"));
+        assert_eq!(&dst[24..32], &0xfeed_face_cafe_beefu64.to_ne_bytes());
+    }
+
     #[test]
     fn every_inline_command_falls_back_to_the_table() {
         let null = std::ptr::null();
@@ -2542,10 +4142,18 @@ mod tests {
         assert!(!p.is_null() && (p as usize).is_multiple_of(0x100));
         // SAFETY: 40 bytes were handed out.
         unsafe { p.write_bytes(0xab, 40) };
-        assert!(allocate_upload(list, 8, 0x30).is_null(), "not a power of two");
+        assert!(
+            allocate_upload(list, 8, 0x30).is_null(),
+            "not a power of two"
+        );
         assert_eq!(reset(list, allocator, null), S_OK);
         // SAFETY: the list is ours.
-        assert!(unsafe { &(*list.cast::<List>()).uploads }.lock().unwrap().is_empty());
+        assert!(
+            unsafe { &(*list.cast::<List>()).uploads }
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
         let release = |o: This| slot::<extern "win64" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);

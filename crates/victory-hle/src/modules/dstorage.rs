@@ -1806,7 +1806,6 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use std::os::windows::ffi::OsStrExt;
     use std::time::{Duration, Instant};
 
     use super::*;
@@ -1824,7 +1823,7 @@ mod tests {
     }
 
     fn open(path: &std::path::Path) -> *mut c_void {
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain([0]).collect();
         let open: extern "win64" fn(*mut c_void, *const u16, *const Guid, Out) -> HRESULT =
             call(factory(), 0x20);
         let mut file = std::ptr::null_mut();
@@ -2133,8 +2132,10 @@ mod tests {
                 xmem::page_window(&[page], 0, PAGE).unwrap().bytes().fill(0);
             }
         }
+        assert_eq!(xmem::XMemFreePhysicalPages(4, pages.as_ptr()), 1);
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_read_into_memory_guarded_for_a_moment_is_tried_again() {
         use windows_sys::Win32::System::Memory::{
@@ -2491,6 +2492,12 @@ mod tests {
             pages
         };
         let (a, b) = (allocate(3), allocate(1));
+        for &page in a.iter().chain(&b) {
+            xmem::page_window(&[page], 0, PAGE)
+                .unwrap()
+                .bytes()
+                .fill(0);
+        }
         let plain = pattern(2 * PAGE + 100);
         let packed = compress_zlib(&plain);
         // One allocation's pages in order (one window), then pages of two

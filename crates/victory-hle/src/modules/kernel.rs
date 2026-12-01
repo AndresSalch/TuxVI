@@ -82,7 +82,7 @@ fn title_path(module: *mut c_void) -> Option<String> {
     };
     let raw = runtime::image_path(base)?.to_string_lossy().into_owned();
     #[cfg(not(windows))]
-    if let Some(name) = std::path::Path::new(&raw).file_name().and_then(|n| n.to_str()) {
+    if let Some(name) = raw.rsplit(['\\', '/']).next() {
         return Some(format!(r"G:\{name}"));
     }
     Some(raw)
@@ -180,7 +180,11 @@ pub extern "win64" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *m
         return e.address as *mut c_void;
     }
     #[cfg(not(windows))]
-    if let Some(e) = registry().iter().flat_map(|other| &other.exports).find(|e| e.name == name) {
+    if let Some(e) = registry()
+        .iter()
+        .flat_map(|other| &other.exports)
+        .find(|e| e.name == name)
+    {
         return e.address as *mut c_void;
     }
     tracing::warn!(module = m.name, %name, "GetProcAddress: not implemented");
@@ -435,14 +439,20 @@ fn title_priority(asked: i32) -> i32 {
 /// [`title_priority`].
 pub extern "win64" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let as_set = *AS_SET.get_or_init(|| std::env::var_os("VICTORY_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
-    let priority = if as_set { priority } else { title_priority(priority) };
+    let as_set = *AS_SET
+        .get_or_init(|| std::env::var_os("VICTORY_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
+    let priority = if as_set {
+        priority
+    } else {
+        title_priority(priority)
+    };
     #[cfg(windows)]
-    unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
+    unsafe {
+        windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority)
+    }
     #[cfg(not(windows))]
     {
-        let _ = (thread, priority);
-        1
+        super::win32_linux::set_thread_priority(thread, priority)
     }
 }
 
@@ -702,18 +712,24 @@ mod tests {
     /// it sets them.
     #[test]
     fn no_title_thread_waits_for_idle_processors() {
-        let given: Vec<i32> = [-15, -2, -1, 0, 1, 2, 15].into_iter().map(title_priority).collect();
+        let given: Vec<i32> = [-15, -2, -1, 0, 1, 2, 15]
+            .into_iter()
+            .map(title_priority)
+            .collect();
         assert_eq!(given, [-1, -1, -1, 0, 1, 2, 15]);
-        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
-        std::thread::spawn(|| {
-            // SAFETY: plain calls on this thread.
-            let thread = unsafe { GetCurrentThread() };
-            assert_eq!(SetThreadPriority(thread, -15), 1);
-            // SAFETY: as above.
-            assert_eq!(unsafe { GetThreadPriority(thread) }, -1);
-        })
-        .join()
-        .unwrap();
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+            std::thread::spawn(|| {
+                // SAFETY: plain calls on this thread.
+                let thread = unsafe { GetCurrentThread() };
+                assert_eq!(SetThreadPriority(thread, -15), 1);
+                // SAFETY: as above.
+                assert_eq!(unsafe { GetThreadPriority(thread) }, -1);
+            })
+            .join()
+            .unwrap();
+        }
     }
 
     #[test]
@@ -721,18 +737,20 @@ mod tests {
         let base = 0x7000_0000_0000;
         runtime::set_image_path(base, std::path::Path::new(r"C:\title\game.exe"));
         let module = base as *mut c_void;
+        #[cfg(windows)]
+        let expected = r"C:\title\game.exe";
+        #[cfg(not(windows))]
+        let expected = r"G:\game.exe";
         let mut buf = [0xFFFFu16; 32];
         let n = GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32);
-        assert_eq!(
-            String::from_utf16_lossy(&buf[..n as usize]),
-            r"C:\title\game.exe"
-        );
+        assert_eq!(String::from_utf16_lossy(&buf[..n as usize]), expected);
         assert_eq!(buf[n as usize], 0);
 
         // Too small: truncated, NUL-terminated, the buffer size returned.
         let mut small = [0u8; 4];
         assert_eq!(GetModuleFileNameA(module, small.as_mut_ptr(), 4), 4);
-        assert_eq!(&small, &[b'C', b':', b'\\', 0]);
+        assert_eq!(&small[..3], &expected.as_bytes()[..3]);
+        assert_eq!(small[3], 0);
     }
 
     /// The title's arguments come right after the program, and the list ends

@@ -10,6 +10,7 @@ pub(crate) struct HostBuffer {
     pub(crate) memory: vk::DeviceMemory,
     pub(crate) size: u64,
     pub(crate) zero_copy: bool,
+    host_ptr: *mut c_void,
 }
 
 impl VulkanContext {
@@ -32,6 +33,8 @@ impl VulkanContext {
         size: u64,
         usage: vk::BufferUsageFlags,
     ) -> Result<HostBuffer> {
+        anyhow::ensure!(size > 0, "cannot import an empty host buffer");
+        anyhow::ensure!(!host_ptr.is_null(), "cannot import a null host pointer");
         let mut ext_buf_info = vk::ExternalMemoryBufferCreateInfo::default()
             .handle_types(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
         let mut buf_info = vk::BufferCreateInfo::default()
@@ -43,12 +46,15 @@ impl VulkanContext {
         }
 
         // SAFETY: valid BufferCreateInfo.
-        let buffer = unsafe { self.device.create_buffer(&buf_info, None) }
-            .context("creating VkBuffer")?;
+        let buffer =
+            unsafe { self.device.create_buffer(&buf_info, None) }.context("creating VkBuffer")?;
         // SAFETY: querying requirements on valid buffer.
         let reqs = unsafe { self.device.get_buffer_memory_requirements(buffer) };
 
-        if self.has_external_host_memory && (host_ptr as usize).is_multiple_of(4096) && size.is_multiple_of(4096) {
+        if self.has_external_host_memory
+            && (host_ptr as usize).is_multiple_of(4096)
+            && size.is_multiple_of(4096)
+        {
             let ext_mem = ash::ext::external_memory_host::Device::new(&self.instance, &self.device);
             // SAFETY: querying host pointer memory properties on page-aligned pointer.
             let mut hp = vk::MemoryHostPointerPropertiesEXT::default();
@@ -75,40 +81,79 @@ impl VulkanContext {
                     // SAFETY: importing page-aligned host pointer into Vulkan memory.
                     if let Ok(memory) = unsafe { self.device.allocate_memory(&alloc_info, None) } {
                         // SAFETY: binding imported memory to buffer at offset 0.
-                        unsafe { self.device.bind_buffer_memory(buffer, memory, 0) }
-                            .context("binding imported host buffer memory")?;
+                        if let Err(error) =
+                            unsafe { self.device.bind_buffer_memory(buffer, memory, 0) }
+                        {
+                            // SAFETY: neither object is in use after bind failure.
+                            unsafe {
+                                self.device.free_memory(memory, None);
+                                self.device.destroy_buffer(buffer, None);
+                            }
+                            return Err(error).context("binding imported host buffer memory");
+                        }
                         return Ok(HostBuffer {
                             buffer,
                             memory,
                             size,
                             zero_copy: true,
+                            host_ptr,
                         });
                     }
                 }
             }
         }
 
-        let mem_type = self
-            .find_memory_type(
-                reqs.memory_type_bits,
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            )
-            .ok_or_else(|| anyhow::anyhow!("no HOST_VISIBLE | HOST_COHERENT memory type"))?;
+        let Some(mem_type) = self.find_memory_type(
+            reqs.memory_type_bits,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        ) else {
+            // SAFETY: no memory has been bound to this buffer.
+            unsafe { self.device.destroy_buffer(buffer, None) };
+            anyhow::bail!("no HOST_VISIBLE | HOST_COHERENT memory type");
+        };
         let alloc_info = vk::MemoryAllocateInfo::default()
             .allocation_size(reqs.size)
             .memory_type_index(mem_type);
         // SAFETY: valid MemoryAllocateInfo.
-        let memory = unsafe { self.device.allocate_memory(&alloc_info, None) }
-            .context("allocating fallback host buffer memory")?;
+        let memory = match unsafe { self.device.allocate_memory(&alloc_info, None) } {
+            Ok(memory) => memory,
+            Err(error) => {
+                // SAFETY: no memory has been bound to this buffer.
+                unsafe { self.device.destroy_buffer(buffer, None) };
+                return Err(error).context("allocating fallback host buffer memory");
+            }
+        };
         // SAFETY: binding allocated memory to buffer at offset 0.
-        unsafe { self.device.bind_buffer_memory(buffer, memory, 0) }
-            .context("binding fallback host buffer memory")?;
+        if let Err(error) = unsafe { self.device.bind_buffer_memory(buffer, memory, 0) } {
+            // SAFETY: neither object is in use after bind failure.
+            unsafe {
+                self.device.free_memory(memory, None);
+                self.device.destroy_buffer(buffer, None);
+            }
+            return Err(error).context("binding fallback host buffer memory");
+        }
         if !host_ptr.is_null() && size > 0 {
             // SAFETY: mapping coherent memory and copying initial guest bytes.
-            unsafe {
-                let dst = self.device.map_memory(memory, 0, size, vk::MemoryMapFlags::empty())?;
-                std::ptr::copy_nonoverlapping(host_ptr as *const u8, dst as *mut u8, size as usize);
-                self.device.unmap_memory(memory);
+            match unsafe {
+                self.device
+                    .map_memory(memory, 0, size, vk::MemoryMapFlags::empty())
+            } {
+                Ok(dst) => unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        host_ptr as *const u8,
+                        dst as *mut u8,
+                        size as usize,
+                    );
+                    self.device.unmap_memory(memory);
+                },
+                Err(error) => {
+                    // SAFETY: memory was not successfully mapped.
+                    unsafe {
+                        self.device.free_memory(memory, None);
+                        self.device.destroy_buffer(buffer, None);
+                    }
+                    return Err(error).context("mapping fallback host buffer memory");
+                }
             }
         }
         Ok(HostBuffer {
@@ -116,7 +161,46 @@ impl VulkanContext {
             memory,
             size,
             zero_copy: false,
+            host_ptr,
         })
+    }
+
+    pub(crate) fn readback_host_buffer(
+        &self,
+        buf: &HostBuffer,
+        ranges: &[(u64, u64)],
+    ) -> Result<()> {
+        if buf.zero_copy || buf.host_ptr.is_null() {
+            return Ok(());
+        }
+        // SAFETY: the buffer's bound memory is host-visible and the
+        // synchronous submission has completed before this is called.
+        let mapped = unsafe {
+            self.device
+                .map_memory(buf.memory, 0, buf.size, vk::MemoryMapFlags::empty())
+        }
+        .context("mapping Vulkan buffer for readback")?;
+        for &(offset, size) in ranges {
+            let Some(end) = offset.checked_add(size) else {
+                unsafe { self.device.unmap_memory(buf.memory) };
+                anyhow::bail!("Vulkan buffer readback range overflow");
+            };
+            if end > buf.size {
+                unsafe { self.device.unmap_memory(buf.memory) };
+                anyhow::bail!("Vulkan buffer readback range exceeds allocation");
+            }
+            // SAFETY: both ranges were checked against the mapped buffer.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (mapped as *const u8).add(offset as usize),
+                    (buf.host_ptr as *mut u8).add(offset as usize),
+                    size as usize,
+                );
+            }
+        }
+        // SAFETY: `memory` is mapped above.
+        unsafe { self.device.unmap_memory(buf.memory) };
+        Ok(())
     }
 
     pub(crate) fn destroy_host_buffer(&self, buf: HostBuffer) {
@@ -157,8 +241,14 @@ mod tests {
                 vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
             )
             .expect("import_host_buffer failed");
-        eprintln!("Imported 64 KiB host RAM into VkBuffer (zero_copy={})", buf.zero_copy);
-        assert!(buf.zero_copy, "RTX 3070 should import page-aligned host RAM zero-copy");
+        eprintln!(
+            "Imported 64 KiB host RAM into VkBuffer (zero_copy={})",
+            buf.zero_copy
+        );
+        assert!(
+            buf.zero_copy,
+            "RTX 3070 should import page-aligned host RAM zero-copy"
+        );
         vk.destroy_host_buffer(buf);
         unsafe { libc::munmap(ptr, len) };
     }

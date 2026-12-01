@@ -257,7 +257,11 @@ fn display_size() -> (u32, u32) {
             Some((w, h)) if (640..=7680).contains(&w) && (360..=4320).contains(&h) => (w, h),
             _ => (3840, 2160),
         };
-        tracing::info!(width = size.0, height = size.1, "display mode reported to the title");
+        tracing::info!(
+            width = size.0,
+            height = size.1,
+            "display mode reported to the title"
+        );
         size
     })
 }
@@ -348,10 +352,16 @@ extern "win64" fn closest_mode(_: This, asked: *const Mode, out: *mut Mode, _: T
     let (dw, dh) = display_size();
     let req = unsafe { asked.as_ref() };
     *out = Mode {
-        width: req.map(|m| if m.width != 0 { m.width } else { dw }).unwrap_or(dw),
-        height: req.map(|m| if m.height != 0 { m.height } else { dh }).unwrap_or(dh),
+        width: req
+            .map(|m| if m.width != 0 { m.width } else { dw })
+            .unwrap_or(dw),
+        height: req
+            .map(|m| if m.height != 0 { m.height } else { dh })
+            .unwrap_or(dh),
         refresh: [60, 1],
-        format: req.map(|m| if m.format != 0 { m.format } else { 28 }).unwrap_or(28),
+        format: req
+            .map(|m| if m.format != 0 { m.format } else { 28 })
+            .unwrap_or(28),
         scanlines: 1,
         scaling: 0,
         flags: 0,
@@ -399,10 +409,16 @@ extern "win64" fn closest_mode1(_: This, asked: *const Mode1, out: *mut Mode1, _
     let (dw, dh) = display_size();
     let req = unsafe { asked.as_ref() };
     *out = Mode1 {
-        width: req.map(|m| if m.width != 0 { m.width } else { dw }).unwrap_or(dw),
-        height: req.map(|m| if m.height != 0 { m.height } else { dh }).unwrap_or(dh),
+        width: req
+            .map(|m| if m.width != 0 { m.width } else { dw })
+            .unwrap_or(dw),
+        height: req
+            .map(|m| if m.height != 0 { m.height } else { dh })
+            .unwrap_or(dh),
         refresh: [60, 1],
-        format: req.map(|m| if m.format != 0 { m.format } else { 28 }).unwrap_or(28),
+        format: req
+            .map(|m| if m.format != 0 { m.format } else { 28 })
+            .unwrap_or(28),
         scanlines: 1,
         scaling: 0,
         flags: 0,

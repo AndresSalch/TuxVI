@@ -528,8 +528,11 @@ mod tests {
         let mut same = std::ptr::null();
         assert_eq!(query_interface(device, &LEVEL_IIDS[4], &mut same), S_OK);
         assert_eq!(same, device);
-        // A Device8 method we have not written fails without crashing.
-        let missing = slot::<extern "win64" fn() -> HRESULT>(device, 0x228);
+        // The debug-filter method is an intentional no-op; an unknown slot
+        // still reports that it is not implemented.
+        let ignored = slot::<extern "win64" fn() -> HRESULT>(device, 0x228);
+        assert_eq!(ignored(), S_OK);
+        let missing = slot::<extern "win64" fn() -> HRESULT>(device, 0x2c8);
         assert_eq!(missing(), E_NOTIMPL);
     }
 
@@ -621,5 +624,24 @@ mod tests {
         assert_eq!(query(&levels, 0x18), (S_OK, 0xc100));
         assert_eq!(query(&levels, 0x10).0, E_INVALIDARG);
         assert_eq!(query(&levels[4..], 0x18).0, UNSUPPORTED);
+    }
+
+    #[test]
+    fn feature_queries_validate_buffer_shapes_and_report_unknown_features() {
+        type Check = extern "win64" fn(This, u32, *mut c_void, u32) -> HRESULT;
+        let device = device();
+        let check = slot::<Check>(device, 0x68);
+        let mut options = [0u32; 16];
+
+        assert_eq!(check(device, 0, std::ptr::null_mut(), 64), E_INVALIDARG);
+        assert_eq!(
+            check(device, 0, options.as_mut_ptr().cast(), 60),
+            E_INVALIDARG
+        );
+        assert_eq!(check(device, 0, options.as_mut_ptr().cast(), 64), S_OK);
+        assert_eq!(
+            check(device, u32::MAX, options.as_mut_ptr().cast(), 64),
+            E_NOTIMPL
+        );
     }
 }

@@ -3,11 +3,12 @@ use std::sync::OnceLock;
 use anyhow::{Context, Result, bail};
 use ash::vk;
 
-pub(crate) mod memory;
-pub(crate) mod exec;
-pub(crate) mod shader;
-pub(crate) mod present;
 pub(crate) mod demo_shaders;
+pub(crate) mod exec;
+pub(crate) mod image;
+pub(crate) mod memory;
+pub(crate) mod present;
+pub(crate) mod shader;
 
 pub(crate) struct VulkanContext {
     pub(crate) entry: ash::Entry,
@@ -19,6 +20,7 @@ pub(crate) struct VulkanContext {
     pub(crate) memory_props: vk::PhysicalDeviceMemoryProperties,
     pub(crate) device_name: String,
     pub(crate) has_external_host_memory: bool,
+    pub(crate) has_sampler_anisotropy: bool,
 }
 
 impl VulkanContext {
@@ -32,8 +34,8 @@ impl VulkanContext {
             .api_version(vk::make_api_version(0, 1, 3, 0));
 
         // SAFETY: querying available instance extensions.
-        let inst_exts = unsafe { entry.enumerate_instance_extension_properties(None) }
-            .unwrap_or_default();
+        let inst_exts =
+            unsafe { entry.enumerate_instance_extension_properties(None) }.unwrap_or_default();
         let wanted_inst_exts = [
             ash::khr::surface::NAME,
             ash::khr::wayland_surface::NAME,
@@ -42,9 +44,9 @@ impl VulkanContext {
         let enabled_inst_exts: Vec<*const i8> = wanted_inst_exts
             .iter()
             .filter(|wanted| {
-                inst_exts.iter().any(|ext| {
-                    ext.extension_name_as_c_str().is_ok_and(|n| n == **wanted)
-                })
+                inst_exts
+                    .iter()
+                    .any(|ext| ext.extension_name_as_c_str().is_ok_and(|n| n == **wanted))
             })
             .map(|c| c.as_ptr())
             .collect();
@@ -82,6 +84,8 @@ impl VulkanContext {
             .into_owned();
         let memory_props =
             unsafe { instance.get_physical_device_memory_properties(physical_device) };
+        let supported_features = unsafe { instance.get_physical_device_features(physical_device) };
+        let has_sampler_anisotropy = supported_features.sampler_anisotropy == vk::TRUE;
         let exts = unsafe { instance.enumerate_device_extension_properties(physical_device) }
             .unwrap_or_default();
         let has_external_host_memory = exts.iter().any(|ext| {
@@ -94,7 +98,10 @@ impl VulkanContext {
             unsafe { instance.get_physical_device_queue_family_properties(physical_device) };
         let graphics_family = families
             .iter()
-            .position(|f| f.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE))
+            .position(|f| {
+                f.queue_flags
+                    .contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
+            })
             .unwrap_or(0) as u32;
 
         let priorities = [1.0_f32];
@@ -108,9 +115,12 @@ impl VulkanContext {
         let mut features13 = vk::PhysicalDeviceVulkan13Features::default()
             .dynamic_rendering(true)
             .synchronization2(true);
+        let features =
+            vk::PhysicalDeviceFeatures::default().sampler_anisotropy(has_sampler_anisotropy);
         let dev_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_infos)
             .enabled_extension_names(&enabled_exts)
+            .enabled_features(&features)
             .push_next(&mut features13);
 
         // SAFETY: valid DeviceCreateInfo on chosen physical device.
@@ -135,6 +145,7 @@ impl VulkanContext {
             memory_props,
             device_name,
             has_external_host_memory,
+            has_sampler_anisotropy,
         })
     }
 }
@@ -167,7 +178,10 @@ mod tests {
 
     #[test]
     fn initializes_vulkan_device() {
-        let vk = context().expect("failed to initialize Vulkan 1.3 device");
+        let Ok(vk) = context() else {
+            eprintln!("Skipping Vulkan initialization test: no Vulkan 1.3 device");
+            return;
+        };
         eprintln!(
             "Vulkan 1.3 initialized on GPU: {} (VK_EXT_external_memory_host={})",
             vk.device_name, vk.has_external_host_memory

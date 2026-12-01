@@ -1,12 +1,12 @@
-//! Fences: a 64-bit value and the events waiting for it. Nothing runs on a
-//! GPU yet, so only signals (the title's, later our queues') move one.
+//! Fences: a 64-bit value and the events waiting for it. Linux queue
+//! submissions wait for their Vulkan completion fence before signaling here.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
 
-use crate::object::{self, E_NOTIMPL, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
+use crate::object::{self, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
 pub(crate) const FENCE_IIDS: [Iid; 5] = [
@@ -37,6 +37,7 @@ struct Fence {
     flags: u32,
     /// Events to set once the value reaches theirs (handles as integers).
     waiters: Mutex<Vec<(u64, usize)>>,
+    changed: Condvar,
 }
 
 fn fence<'a>(this: This) -> &'a Fence {
@@ -57,6 +58,7 @@ pub(crate) extern "win64" fn create(
         value: AtomicU64::new(initial),
         flags,
         waiters: Mutex::new(Vec::new()),
+        changed: Condvar::new(),
     });
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
 }
@@ -112,19 +114,21 @@ extern "win64" fn set_event_on_completion(this: This, value: u64, event: *mut c_
             drop(waiters);
             crate::queue::before_sync();
             crate::host::settle_for_fence();
-            if fence.value.load(Ordering::Acquire) >= value {
-                return S_OK;
-            }
-            tracing::warn!(value, "blocking fence wait not implemented");
-            return E_NOTIMPL;
+            waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
         }
-        // shortcut: a null event means "block until reached"; nothing can
-        // reach it while no GPU work runs, so fail instead of hanging.
-        tracing::warn!(value, "blocking fence wait not implemented");
-        return E_NOTIMPL;
+        while fence.value.load(Ordering::Acquire) < value {
+            waiters = fence
+                .changed
+                .wait(waiters)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        return S_OK;
     }
     waiters.push((value, event as usize));
     S_OK
+}
+pub(crate) fn wait_for_value(this: This, value: u64) -> HRESULT {
+    set_event_on_completion(this, value, std::ptr::null_mut())
 }
 /// Moves the fence to `value` and sets the events that waited for it.
 pub(crate) fn set(this: This, value: u64) {
@@ -140,6 +144,7 @@ pub(crate) fn set(this: This, value: u64) {
         }
         !reached
     });
+    fence.changed.notify_all();
 }
 pub(crate) extern "win64" fn signal(this: This, value: u64) -> HRESULT {
     let _called = crate::timeline::span("a fence set");
@@ -201,7 +206,7 @@ mod tests {
         assert_eq!(wait(f, 5, event), S_OK, "already reached");
         // SAFETY: as above.
         assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_OBJECT_0);
-        assert_eq!(wait(f, 9, std::ptr::null_mut()), E_NOTIMPL);
+        assert_eq!(wait(f, 5, std::ptr::null_mut()), S_OK);
         // The title reads the value at the fence's address.
         let at = slot::<extern "win64" fn(This) -> u64>(f, 0x60)(f);
         // SAFETY: the fence's value.
@@ -209,6 +214,25 @@ mod tests {
         // SAFETY: ours.
         unsafe { CloseHandle(event) };
         assert_eq!(slot::<extern "win64" fn(This) -> u32>(f, 0x10)(f), 0);
+    }
+
+    #[test]
+    fn null_event_wait_blocks_until_the_fence_is_signaled() {
+        type Wait = extern "win64" fn(This, u64, *mut c_void) -> HRESULT;
+        type Signal = extern "win64" fn(This, u64) -> HRESULT;
+        type Release = extern "win64" fn(This) -> u32;
+
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        let wait = slot::<Wait>(f, 0x48);
+        let signal = slot::<Signal>(f, 0x50);
+        let fence_addr = f as usize;
+        let waiter = std::thread::spawn(move || wait(fence_addr as This, 9, std::ptr::null_mut()));
+
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        assert_eq!(signal(f, 9), S_OK);
+        assert_eq!(waiter.join().unwrap(), S_OK);
+        assert_eq!(slot::<Release>(f, 0x10)(f), 0);
     }
 
     #[test]
