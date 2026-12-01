@@ -23,18 +23,22 @@ static MOUSE_X: AtomicI32 = AtomicI32::new(0);
 static MOUSE_Y: AtomicI32 = AtomicI32::new(0);
 static MOUSE_DX: AtomicI32 = AtomicI32::new(0);
 static MOUSE_DY: AtomicI32 = AtomicI32::new(0);
+static MOUSE_WHEEL_X: AtomicI32 = AtomicI32::new(0);
+static MOUSE_WHEEL_Y: AtomicI32 = AtomicI32::new(0);
 
 pub fn pressed_virtual_keys() -> Vec<u8> {
     (1u8..=254u8)
         .filter(|&vk| KEY_DOWN[vk as usize].load(Ordering::Relaxed))
         .collect()
 }
-pub fn take_mouse_state() -> (f32, f32, f32, f32, u8) {
+pub fn take_mouse_state() -> (f32, f32, f32, f32, i32, i32, u8) {
     (
         MOUSE_X.load(Ordering::Relaxed) as f32,
         MOUSE_Y.load(Ordering::Relaxed) as f32,
         MOUSE_DX.swap(0, Ordering::Relaxed) as f32 / 100.0,
         MOUSE_DY.swap(0, Ordering::Relaxed) as f32 / 100.0,
+        MOUSE_WHEEL_X.swap(0, Ordering::Relaxed),
+        MOUSE_WHEEL_Y.swap(0, Ordering::Relaxed),
         MOUSE_BUTTONS.load(Ordering::Relaxed),
     )
 }
@@ -854,6 +858,16 @@ impl ApplicationHandler for PresenterApp {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                let (x, y) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => {
+                        ((x * 120.0).round() as i32, (y * 120.0).round() as i32)
+                    }
+                    MouseScrollDelta::PixelDelta(position) => {
+                        (position.x.round() as i32, position.y.round() as i32)
+                    }
+                };
+                MOUSE_WHEEL_X.fetch_add(x, Ordering::Relaxed);
+                MOUSE_WHEEL_Y.fetch_add(y, Ordering::Relaxed);
                 if self.demo_mode {
                     tracing::info!(?delta, "window-test: mouse wheel");
                 }

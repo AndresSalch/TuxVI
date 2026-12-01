@@ -325,14 +325,23 @@ static DEVICE_VTABLE: Methods<6> = Methods([
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+
     use super::*;
     use crate::modules::xasync::E_NOT_SUFFICIENT_BUFFER;
     use crate::modules::xgameruntime::method as slot;
 
+    static COMPLETIONS: AtomicU32 = AtomicU32::new(0);
+    static COMPLETION_STATUS: AtomicI32 = AtomicI32::new(0);
+
+    extern "win64" fn completed(block: *mut AsyncBlock) {
+        COMPLETION_STATUS.store(xasync::XAsyncGetStatus(block, false), Ordering::SeqCst);
+        COMPLETIONS.fetch_add(1, Ordering::SeqCst);
+    }
+
     #[test]
     fn a_gamertag_without_a_suffix_has_an_empty_modern_suffix() {
-        type Gamertag =
-            extern "win64" fn(This, Handle, u32, usize, *mut u8, *mut usize) -> HRESULT;
+        type Gamertag = extern "win64" fn(This, Handle, u32, usize, *mut u8, *mut usize) -> HRESULT;
         let this: This = &OBJECT;
         let user = std::ptr::null();
         // Classic, modern, modern suffix, unique modern; through both slots.
@@ -353,17 +362,22 @@ mod tests {
         type Add = extern "win64" fn(This, u32, *mut AsyncBlock) -> HRESULT;
         type AddResult = extern "win64" fn(This, *mut AsyncBlock, *mut Handle) -> HRESULT;
         type GetId = extern "win64" fn(This, Handle, *mut u64) -> HRESULT;
-        type Gamertag =
-            extern "win64" fn(This, Handle, u32, usize, *mut u8, *mut usize) -> HRESULT;
+        type Gamertag = extern "win64" fn(This, Handle, u32, usize, *mut u8, *mut usize) -> HRESULT;
         let this: This = &OBJECT;
+        COMPLETIONS.store(0, Ordering::SeqCst);
+        COMPLETION_STATUS.store(0, Ordering::SeqCst);
+        let mut queue = std::ptr::null();
+        assert_eq!(xasync::XTaskQueueCreate(3, 3, &mut queue), S_OK);
         let mut block = AsyncBlock {
-            queue: std::ptr::null(),
+            queue,
             context: std::ptr::null_mut(),
-            callback: None,
+            callback: Some(completed),
             internal: [0; 4],
         };
         assert_eq!(slot::<Add>(&OBJECT, 0x38)(this, 1, &mut block), S_OK);
         assert_eq!(xasync::XAsyncGetStatus(&mut block, true), S_OK);
+        assert_eq!(COMPLETIONS.load(Ordering::SeqCst), 1);
+        assert_eq!(COMPLETION_STATUS.load(Ordering::SeqCst), S_OK);
         let mut handle = std::ptr::null();
         assert_eq!(
             slot::<AddResult>(&OBJECT, 0x40)(this, &mut block, &mut handle),
@@ -373,6 +387,13 @@ mod tests {
         let mut xuid = 0;
         assert_eq!(slot::<GetId>(&OBJECT, 0x58)(this, handle, &mut xuid), S_OK);
         assert_eq!(xuid, XUID);
+        type GetState = extern "win64" fn(This, Handle, *mut u32) -> HRESULT;
+        let mut state = u32::MAX;
+        assert_eq!(
+            slot::<GetState>(&OBJECT, 0x70)(this, handle, &mut state),
+            S_OK
+        );
+        assert_eq!(state, 0, "the offline user is signed in");
 
         let mut name = [0u8; 16];
         let mut used = 0;
@@ -421,5 +442,8 @@ mod tests {
             xasync::XAsyncGetStatus(&mut block, true),
             FAILED_TO_GET_TOKEN
         );
+        type Close = extern "win64" fn(This, Handle);
+        slot::<Close>(&OBJECT, 0x20)(this, handle);
+        xasync::XTaskQueueCloseHandle(queue);
     }
 }

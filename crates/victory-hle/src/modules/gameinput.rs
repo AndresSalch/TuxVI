@@ -30,6 +30,7 @@ const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
 
 /// Input kinds (bits) our devices have.
 const KEYBOARD_KIND: u32 = 0x10;
+const MOUSE_KIND: u32 = 0x20;
 const GAMEPAD_KIND: u32 = 0x4_0000;
 /// Device status of a connected device: connected, input enabled.
 const STATUS_CONNECTED: u32 = 0x3;
@@ -55,7 +56,8 @@ const RIGHT_STICK: u32 = 0x2000;
 const PADS: usize = 4;
 const FALLBACK: usize = PADS;
 const KEYBOARD: usize = PADS + 1;
-const DEVICES: usize = PADS + 2;
+const MOUSE: usize = PADS + 2;
+const DEVICES: usize = PADS + 3;
 
 /// Readings kept per device for next/previous lookups.
 const HISTORY: usize = 256;
@@ -259,6 +261,18 @@ struct PadState {
     right_y: f32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct MouseState {
+    buttons: u32,
+    position_x: i32,
+    position_y: i32,
+    wheel_x: i32,
+    wheel_y: i32,
+}
+
+const _: () = assert!(size_of::<MouseState>() == 20);
+
 /// One key held down: scan code (0xE0xx when extended), character, key.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -284,6 +298,10 @@ trait Source: Send {
     /// mouse-look capture must be released without warping the cursor.
     fn mouse_pad(&mut self, _active: bool) -> PadState {
         PadState::default()
+    }
+    /// Raw mouse state and its contribution to the keyboard stand-in pad.
+    fn mouse(&mut self, active: bool) -> (Option<MouseState>, PadState) {
+        (None, self.mouse_pad(active))
     }
 }
 
@@ -389,6 +407,8 @@ const _: () = assert!(std::mem::offset_of!(DeviceInfo, id) == 0x20);
 fn kind(index: usize) -> u32 {
     if index == KEYBOARD {
         KEYBOARD_KIND
+    } else if index == MOUSE {
+        MOUSE_KIND
     } else {
         GAMEPAD_KIND
     }
@@ -426,6 +446,7 @@ impl Device {
 enum Value {
     Pad(PadState),
     Keys(Vec<KeyState>),
+    Mouse(MouseState),
 }
 
 #[repr(C)]
@@ -443,6 +464,7 @@ impl Reading {
         match self.value {
             Value::Pad(_) => GAMEPAD_KIND,
             Value::Keys(_) => KEYBOARD_KIND,
+            Value::Mouse(_) => MOUSE_KIND,
         }
     }
 }
@@ -607,17 +629,17 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys, mouse) = {
+        let (pads, keys, mouse, mouse_state) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             let keys = source.keys();
             let stand_in_active = self.one_pad || pads.iter().all(Option::is_none);
-            let mouse = source.mouse_pad(stand_in_active);
-            (pads, keys, mouse)
+            let (mouse_state, mouse) = source.mouse(stand_in_active);
+            (pads, keys, mouse, mouse_state)
         };
         let events = self
             .state()
-            .poll(&self.devices, self.one_pad, pads, keys, mouse);
+            .poll(&self.devices, self.one_pad, pads, keys, mouse, mouse_state);
         self.deliver(events);
     }
 
@@ -664,6 +686,7 @@ impl State {
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
         mouse: PadState,
+        mouse_state: Option<MouseState>,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
@@ -672,6 +695,13 @@ impl State {
             let pad = pads.into_iter().flatten().fold(stand_in, merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+            self.update(
+                devices,
+                MOUSE,
+                mouse_state.map(Value::Mouse),
+                now,
+                &mut events,
+            );
             return events;
         }
         let any_pad = pads.iter().any(Option::is_some);
@@ -681,6 +711,13 @@ impl State {
         let fallback = (!any_pad).then_some(Value::Pad(stand_in));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+        self.update(
+            devices,
+            MOUSE,
+            mouse_state.map(Value::Mouse),
+            now,
+            &mut events,
+        );
         events
     }
 
@@ -814,14 +851,30 @@ fn host() -> Box<dyn Source> {
         fn pad(&mut self, slot: usize) -> Option<PadState> { if slot == 0 { self.scan_tick = self.scan_tick.wrapping_add(1); } self.poll_slot(slot) }
         fn keys(&mut self) -> Vec<KeyState> { victory_gpu::pressed_virtual_keys().into_iter().map(|vk| KeyState { scan_code: vk as u32, code_point: 0, virtual_key: vk, dead_key: false }).collect() }
         fn rumble(&mut self, _: usize, _: u16, _: u16) {}
-        fn mouse_pad(&mut self, active: bool) -> PadState {
-            if !active { let _ = victory_gpu::take_mouse_state(); return PadState::default(); }
-            let (_, _, dx, dy, btns) = victory_gpu::take_mouse_state();
-            let mut st = PadState { right_x: (dx * 0.05).clamp(-1.0, 1.0), right_y: (-dy * 0.05).clamp(-1.0, 1.0), ..PadState::default() };
-            if btns & 1 != 0 { st.right_trigger = 1.0; }
-            if btns & 2 != 0 { st.left_trigger = 1.0; }
-            if btns & 4 != 0 { st.buttons |= Y; }
-            st
+        fn mouse(&mut self, active: bool) -> (Option<MouseState>, PadState) {
+            let (x, y, dx, dy, wheel_x, wheel_y, buttons) = victory_gpu::take_mouse_state();
+            let state = MouseState {
+                buttons: u32::from(buttons),
+                position_x: x as i32,
+                position_y: y as i32,
+                wheel_x,
+                wheel_y,
+            };
+            let mut pad = PadState::default();
+            if active {
+                pad.right_x = (dx * 0.05).clamp(-1.0, 1.0);
+                pad.right_y = (-dy * 0.05).clamp(-1.0, 1.0);
+                if buttons & 1 != 0 {
+                    pad.right_trigger = 1.0;
+                }
+                if buttons & 2 != 0 {
+                    pad.left_trigger = 1.0;
+                }
+                if buttons & 4 != 0 {
+                    pad.buttons |= Y;
+                }
+            }
+            (Some(state), pad)
         }
     }
     Box::new(LinuxHost { pads: Default::default(), scan_tick: 0 })
@@ -1305,7 +1358,7 @@ extern "win64" fn reading_device(this: *const Reading, out: *mut *const Device) 
 extern "win64" fn key_count(this: *const Reading) -> u32 {
     match &reading(this).value {
         Value::Keys(keys) => keys.len() as u32,
-        Value::Pad(_) => 0,
+        Value::Pad(_) | Value::Mouse(_) => 0,
     }
 }
 extern "win64" fn key_state(this: *const Reading, count: u32, out: *mut KeyState) -> u32 {
@@ -1323,6 +1376,16 @@ extern "win64" fn key_state(this: *const Reading, count: u32, out: *mut KeyState
 extern "win64" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bool {
     match &reading(this).value {
         Value::Pad(state) if !out.is_null() => {
+            // SAFETY: checked non-null.
+            unsafe { out.write(*state) };
+            true
+        }
+        _ => false,
+    }
+}
+extern "win64" fn mouse_state(this: *const Reading, out: *mut MouseState) -> bool {
+    match &reading(this).value {
+        Value::Mouse(state) if !out.is_null() => {
             // SAFETY: checked non-null.
             unsafe { out.write(*state) };
             true
@@ -1352,7 +1415,7 @@ static READING: Table<25> = Table([
     nothing as *const (),           // 0x68
     key_count as *const (),         // 0x70
     key_state as *const (),         // 0x78
-    nothing as *const (),           // 0x80 mouse
+    mouse_state as *const (),       // 0x80 mouse
     nothing as *const (),           // 0x88 touch
     nothing as *const (),           // 0x90
     nothing as *const (),           // 0x98 motion
@@ -1796,6 +1859,7 @@ mod tests {
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
         mouse: PadState,
+        mouse_state: Option<MouseState>,
         mouse_active_log: Vec<bool>,
         rumble: Vec<(usize, u16, u16)>,
     }
@@ -1812,14 +1876,17 @@ mod tests {
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             self.0.lock().unwrap().rumble.push((slot, low, high));
         }
-        fn mouse_pad(&mut self, active: bool) -> PadState {
+        fn mouse(&mut self, active: bool) -> (Option<MouseState>, PadState) {
             let mut host = self.0.lock().unwrap();
             host.mouse_active_log.push(active);
-            if active {
-                host.mouse
-            } else {
-                PadState::default()
-            }
+            (
+                host.mouse_state,
+                if active {
+                    host.mouse
+                } else {
+                    PadState::default()
+                },
+            )
         }
     }
 
@@ -2050,6 +2117,30 @@ mod tests {
     }
 
     #[test]
+    fn mouse_state_is_polled_as_a_mouse_reading() {
+        let (hub, host) = fake();
+        let expected = MouseState {
+            buttons: 0b101,
+            position_x: 321,
+            position_y: 123,
+            wheel_x: 120,
+            wheel_y: -240,
+        };
+        host.lock().unwrap().mouse_state = Some(expected);
+        hub.poll();
+
+        let r = current(hub, MOUSE_KIND, MOUSE).unwrap();
+        assert_eq!(reading(r).kind(), MOUSE_KIND);
+        let get_state =
+            slot::<extern "win64" fn(*const Reading, *mut MouseState) -> bool, _>(r, 0x80);
+        let mut state = MouseState::default();
+        assert!(get_state(r, &mut state));
+        assert_eq!(state, expected);
+        assert!(!get_state(r, std::ptr::null_mut()));
+        release(r);
+    }
+
+    #[test]
     fn a_host_pad_feeds_the_one_pad_which_never_goes() {
         let (hub, host) = fake_with(true);
         let log = Log::default();
@@ -2057,7 +2148,7 @@ mod tests {
         assert_eq!(*log.lock().unwrap(), [(FALLBACK, STATUS_CONNECTED, 0)]);
         let pad = |hub: &Hub| match &hub.state().slots[FALLBACK].history.back().unwrap().value {
             Value::Pad(p) => *p,
-            Value::Keys(_) => unreachable!(),
+            Value::Keys(_) | Value::Mouse(_) => unreachable!(),
         };
         host.lock().unwrap().keys = vec![key(b'D')];
         hub.poll();

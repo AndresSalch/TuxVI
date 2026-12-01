@@ -22,10 +22,10 @@ single machine: Linux x86-64, NVIDIA GeForce RTX 3070, PipeWire, and Vulkan 1.3.
 |------------|-----------------------------------|
 | Boot and PE/COFF loading (`victory-loader`) | Working: native PE loader via ELF/mmap, TEB/TLS setup in the GS segment, and TLS callbacks |
 | Storage and memory (`victory-hle`) | Working: `memfd`-backed XMem physical pages, `VirtualAlloc`/`VirtualFree` placeholder splitting, and opening all 12 `.rpf` files through DirectStorage |
-| Shaders and GPU backend (`victory-shader` + `victory-gpu`) | Unit and GPU test suites pass: RDNA emission to SPIR-V with UBO/SSBO/2D texture sampling and static samplers (216 tests passed); dynamic Vulkan 1.3 rendering, deferred command lists, descriptor sets, and `PresentX` readback (75 tests passed). Game startup stops before the first frame during an early shader-cache linear arena allocation (`0x144db9277`) |
-| Audio (WASAPI backend over `PipeWire`) | Implemented |
-| Input (`GameInput` keyboard and controller HLE) | Implemented |
-| Saves / GDK platform (`XUser` / `XGameSave`) | Not yet implemented |
+| Shaders and GPU backend (`victory-shader` + `victory-gpu`) | Unit and GPU test suites pass: RDNA emission to SPIR-V with UBO/SSBO/2D texture sampling and static samplers (218 tests passed); dynamic Vulkan 1.3 rendering, BC1-BC7 textures, storage images, direct swapchain blit, and `PresentX` readback fallback (78 tests passed). Game startup stops before the first frame during an early shader-cache linear arena allocation (`0x144db9277`) |
+| Audio (WASAPI backend over PipeWire, with PulseAudio fallback) | Implemented |
+| Input (`GameInput` keyboard, mouse, and controller HLE) | Implemented |
+| Saves / GDK platform (`XUser` / `XGameSave`) | Implemented: local offline profile and filesystem-backed save containers |
 
 ### Changes in this fork compared to upstream
 
@@ -51,8 +51,10 @@ single machine: Linux x86-64, NVIDIA GeForce RTX 3070, PipeWire, and Vulkan 1.3.
   texture sampling, and static samplers.
 
 **Audio and input**
-- Implements a WASAPI backend over PipeWire and GameInput HLE for keyboard
-  and controller input.
+- Implements a WASAPI backend over PipeWire (with PulseAudio fallback) and
+  GameInput HLE for keyboard, mouse, and controller input.
+- Provides a local offline XUser profile and filesystem-backed XGameSave
+  containers without Xbox Live or cloud dependencies.
 
 ### Running it here
 

@@ -164,6 +164,6 @@ pub fn pressed_virtual_keys() -> Vec<u8> {
     vulkan::present::pressed_virtual_keys()
 }
 #[cfg(not(windows))]
-pub fn take_mouse_state() -> (f32, f32, f32, f32, u8) {
+pub fn take_mouse_state() -> (f32, f32, f32, f32, i32, i32, u8) {
     vulkan::present::take_mouse_state()
 }
