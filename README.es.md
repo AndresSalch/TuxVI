@@ -1,4 +1,4 @@
-# TuxVI — Puerto nativo de VIctory para Linux (en desarrollo)
+# TuxVI — Port nativo de VIctory para Linux (en desarrollo)
 
 TuxVI es un fork de
 [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD),
