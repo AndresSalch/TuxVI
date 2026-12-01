@@ -1,5 +1,5 @@
 # TuxVI — Native VIctory Port for Linux (In Development)
-[![en](https://img.shields.io/badge/lang-es-red.svg)](https://github.com/AndresSalch/TuxVI/blob/linux-port/README.es.md)
+[![es](https://img.shields.io/badge/lang-es-red.svg)](https://github.com/AndresSalch/TuxVI/blob/linux-port/README.es.md)
 
 TuxVI is a fork of
 [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD),
