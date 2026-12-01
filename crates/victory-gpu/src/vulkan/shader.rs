@@ -782,10 +782,17 @@ impl VulkanContext {
         let pipe_info = vk::ComputePipelineCreateInfo::default()
             .stage(stage)
             .layout(layout);
-        let pipelines = match unsafe {
-            self.device
-                .create_compute_pipelines(vk::PipelineCache::null(), &[pipe_info], None)
-        } {
+        let created = {
+            let _cache = self
+                .pipeline_cache_lock
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            unsafe {
+                self.device
+                    .create_compute_pipelines(self.pipeline_cache, &[pipe_info], None)
+            }
+        };
+        let pipelines = match created {
             Ok(pipelines) => pipelines,
             Err((_, error)) => {
                 unsafe {
@@ -796,6 +803,7 @@ impl VulkanContext {
                 return Err(error).context("creating Vulkan compute pipeline");
             }
         };
+        self.persist_pipeline_cache();
         unsafe { self.device.destroy_shader_module(module, None) };
         Ok(ComputePipeline {
             set_layouts,
@@ -971,10 +979,17 @@ impl VulkanContext {
             .dynamic_state(&ds)
             .layout(layout)
             .push_next(&mut rendering);
-        let pipes = match unsafe {
-            self.device
-                .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
-        } {
+        let created = {
+            let _cache = self
+                .pipeline_cache_lock
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            unsafe {
+                self.device
+                    .create_graphics_pipelines(self.pipeline_cache, &[info], None)
+            }
+        };
+        let pipes = match created {
             Ok(pipelines) => pipelines,
             Err((_, error)) => {
                 unsafe {
@@ -986,6 +1001,7 @@ impl VulkanContext {
                 return Err(error).context("creating Vulkan graphics pipeline");
             }
         };
+        self.persist_pipeline_cache();
         unsafe {
             self.device.destroy_shader_module(vs, None);
             self.device.destroy_shader_module(fs, None);

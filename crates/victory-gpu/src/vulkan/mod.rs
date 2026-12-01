@@ -1,4 +1,7 @@
-use std::sync::OnceLock;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result, bail};
 use ash::vk;
@@ -17,6 +20,10 @@ pub(crate) struct VulkanContext {
     pub(crate) device: ash::Device,
     pub(crate) graphics_queue: vk::Queue,
     pub(crate) graphics_family: u32,
+    pub(crate) graphics_queue_lock: Mutex<()>,
+    pub(crate) pipeline_cache: vk::PipelineCache,
+    pub(crate) pipeline_cache_lock: Mutex<()>,
+    pipeline_cache_path: Option<PathBuf>,
     pub(crate) memory_props: vk::PhysicalDeviceMemoryProperties,
     pub(crate) device_name: String,
     pub(crate) has_external_host_memory: bool,
@@ -134,6 +141,19 @@ impl VulkanContext {
         // SAFETY: valid DeviceCreateInfo on chosen physical device.
         let device = unsafe { instance.create_device(physical_device, &dev_info, None) }
             .context("creating Vulkan 1.3 logical device")?;
+        let pipeline_cache_path = PIPELINE_CACHE_DIR
+            .get()
+            .map(|dir| dir.join("vulkan-pipeline.cache"));
+        let pipeline_cache = match create_pipeline_cache(&device, pipeline_cache_path.as_deref()) {
+            Ok(cache) => cache,
+            Err(error) => {
+                unsafe {
+                    device.destroy_device(None);
+                    instance.destroy_instance(None);
+                }
+                return Err(error);
+            }
+        };
         // SAFETY: queue 0 was created in `queue_infos`.
         let graphics_queue = unsafe { device.get_device_queue(graphics_family, 0) };
 
@@ -150,6 +170,10 @@ impl VulkanContext {
             device,
             graphics_queue,
             graphics_family,
+            graphics_queue_lock: Mutex::new(()),
+            pipeline_cache,
+            pipeline_cache_lock: Mutex::new(()),
+            pipeline_cache_path,
             memory_props,
             device_name,
             has_external_host_memory,
@@ -165,8 +189,131 @@ impl Drop for VulkanContext {
         // SAFETY: shutting down Vulkan device and instance on drop.
         unsafe {
             let _ = self.device.device_wait_idle();
+        }
+        self.persist_pipeline_cache();
+        // SAFETY: destroying the cache before its device.
+        unsafe {
+            self.device
+                .destroy_pipeline_cache(self.pipeline_cache, None);
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
+        }
+    }
+}
+
+static PIPELINE_CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
+static CACHE_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn set_pipeline_cache_dir(dir: PathBuf) {
+    if VK.get().is_some() {
+        tracing::warn!(
+            directory = %dir.display(),
+            "Vulkan pipeline cache configured after device initialization; disk cache will take effect next run"
+        );
+    }
+    if let Err(dir) = PIPELINE_CACHE_DIR.set(dir) {
+        if PIPELINE_CACHE_DIR.get() != Some(&dir) {
+            tracing::warn!(
+                directory = %dir.display(),
+                "Vulkan pipeline cache directory was already configured"
+            );
+        }
+    }
+}
+
+fn create_pipeline_cache(device: &ash::Device, path: Option<&Path>) -> Result<vk::PipelineCache> {
+    let data = match path {
+        Some(path) => match std::fs::read(path) {
+            Ok(data) => data,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => {
+                tracing::warn!(path = %path.display(), error = %error, "reading Vulkan pipeline cache failed; starting empty");
+                Vec::new()
+            }
+        },
+        None => Vec::new(),
+    };
+    let info = vk::PipelineCacheCreateInfo::default().initial_data(&data);
+    match unsafe { device.create_pipeline_cache(&info, None) } {
+        Ok(cache) => Ok(cache),
+        Err(error) if !data.is_empty() => {
+            tracing::warn!(
+                path = %path.map_or_else(|| "<unknown>".to_owned(), |path| path.display().to_string()),
+                error = %error,
+                "Vulkan rejected pipeline cache data; starting empty"
+            );
+            let empty = vk::PipelineCacheCreateInfo::default();
+            unsafe { device.create_pipeline_cache(&empty, None) }
+                .context("creating empty Vulkan pipeline cache")
+        }
+        Err(error) => Err(error).context("creating Vulkan pipeline cache"),
+    }
+}
+
+fn write_pipeline_cache(path: &Path, data: &[u8]) -> Result<()> {
+    let parent = path.parent().context("pipeline cache path has no parent")?;
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("creating pipeline cache directory {}", parent.display()))?;
+    let mut staging = None;
+    for _ in 0..128 {
+        let id = CACHE_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let temp = parent.join(format!(".vulkan-pipeline-{}-{id}.tmp", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+        {
+            Ok(file) => {
+                staging = Some((temp, file));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("creating temporary cache file {}", temp.display()));
+            }
+        }
+    }
+    let (temp, mut file) = staging.context("could not create a unique Vulkan cache staging file")?;
+    let result = (|| {
+        file.write_all(data)
+            .with_context(|| format!("writing temporary cache file {}", temp.display()))?;
+        file.sync_all()
+            .with_context(|| format!("syncing temporary cache file {}", temp.display()))?;
+        drop(file);
+        std::fs::rename(&temp, path)
+            .with_context(|| format!("publishing Vulkan pipeline cache {}", path.display()))?;
+        std::fs::File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .with_context(|| format!("syncing pipeline cache directory {}", parent.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(temp);
+    }
+    result
+}
+
+impl VulkanContext {
+    fn persist_pipeline_cache(&self) {
+        let Some(path) = self.pipeline_cache_path.as_deref() else {
+            return;
+        };
+        let data = {
+            let _guard = self
+                .pipeline_cache_lock
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            match unsafe { self.device.get_pipeline_cache_data(self.pipeline_cache) } {
+                Ok(data) => data,
+                Err(error) => {
+                    tracing::warn!(error = %error, "reading Vulkan pipeline cache data failed");
+                    return;
+                }
+            }
+        };
+        if let Err(error) = write_pipeline_cache(path, &data) {
+            tracing::warn!(path = %path.display(), error = %error, "saving Vulkan pipeline cache failed");
         }
     }
 }
@@ -180,6 +327,12 @@ pub(crate) fn context() -> Result<&'static VulkanContext> {
     let vk = VulkanContext::new()?;
     let _ = VK.set(vk);
     Ok(VK.get().unwrap())
+}
+
+pub(crate) fn save_pipeline_cache() {
+    if let Some(vk) = VK.get() {
+        vk.persist_pipeline_cache();
+    }
 }
 
 #[cfg(test)]
@@ -197,5 +350,29 @@ mod tests {
             vk.device_name, vk.has_external_host_memory
         );
         assert!(!vk.device_name.is_empty());
+    }
+
+    #[test]
+    fn pipeline_cache_data_round_trips_on_disk() {
+        let Ok(vk) = context() else {
+            eprintln!("Skipping Vulkan pipeline-cache test: no Vulkan 1.3 device");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vulkan-pipeline.cache");
+        let cache = create_pipeline_cache(&vk.device, Some(&path)).unwrap();
+        let first = unsafe { vk.device.get_pipeline_cache_data(cache).unwrap() };
+        write_pipeline_cache(&path, &first).unwrap();
+        let loaded = create_pipeline_cache(&vk.device, Some(&path)).unwrap();
+        let second = unsafe { vk.device.get_pipeline_cache_data(loaded).unwrap() };
+        assert_eq!(first, second);
+        unsafe {
+            vk.device.destroy_pipeline_cache(loaded, None);
+            vk.device.destroy_pipeline_cache(cache, None);
+        }
+        std::fs::write(&path, b"invalid Vulkan pipeline cache").unwrap();
+        let recovered = create_pipeline_cache(&vk.device, Some(&path)).unwrap();
+        assert!(!unsafe { vk.device.get_pipeline_cache_data(recovered).unwrap() }.is_empty());
+        unsafe { vk.device.destroy_pipeline_cache(recovered, None) };
     }
 }

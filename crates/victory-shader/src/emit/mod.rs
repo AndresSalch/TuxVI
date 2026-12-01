@@ -284,6 +284,15 @@ fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
 pub fn translation_fingerprint() -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(env!("VICTORY_SHADER_SOURCE_HASH").as_bytes());
+    out.extend_from_slice(&translation_settings_fingerprint());
+    out
+}
+
+/// The translation settings and host facts without the translator source
+/// hash. Persistent caches can use this with [`crate::TRANSLATOR_VERSION`]
+/// so unrelated rebuilds do not invalidate translations.
+pub fn translation_settings_fingerprint() -> Vec<u8> {
+    let mut out = Vec::new();
     out.push(u8::from(cfg!(feature = "diagnostics")));
     out.push(u8::from(cfg!(debug_assertions)));
     for name in env!("VICTORY_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty()) {

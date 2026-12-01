@@ -64,7 +64,6 @@ pub fn run(
     }
 
     let images = cfg.cache_subdir("images")?;
-    #[cfg(windows)]
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     #[cfg(windows)]
     let image = if let Some(preset) = fsr {

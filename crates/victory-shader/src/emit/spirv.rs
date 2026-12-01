@@ -9,7 +9,7 @@ use crate::resource::{self, Address, Descriptor, Resources, Role, Site, Source};
 use crate::structure;
 use std::collections::HashMap;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpirvShader {
     pub stage: HwStage,
     pub words: Vec<u32>,

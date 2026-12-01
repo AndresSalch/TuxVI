@@ -148,7 +148,7 @@ pub(crate) struct Shader {
 #[cfg(not(windows))]
 impl Shader {
     pub(crate) fn spirv(&self) -> Option<&victory_shader::emit::spirv::SpirvShader> {
-        self.spirv.get_or_init(|| match victory_shader::emit::spirv::translate_spirv(&self.container) {
+        self.spirv.get_or_init(|| match crate::spirv_cache::spirv_shader(&self.container) {
             Ok(spv) => Some(spv),
             Err(e) => { tracing::debug!(stage = self.stage, hash = %self.hash, error = %e, "SPIR-V translation skipped"); None }
         }).as_ref()
@@ -563,40 +563,6 @@ pub(crate) fn bound(this: This) {
     let frame = crate::frame::current();
     for shader in &p.shaders {
         tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
-    }
-    #[cfg(not(windows))]
-    if let Ok(vk) = crate::vulkan::context() {
-        let vs = p
-            .shaders
-            .iter()
-            .find(|s| s.stage == "vertex")
-            .and_then(|s| s.spirv());
-        let ps = p
-            .shaders
-            .iter()
-            .find(|s| s.stage == "pixel")
-            .and_then(|s| s.spirv());
-        let cs = p
-            .shaders
-            .iter()
-            .find(|s| s.stage == "compute")
-            .and_then(|s| s.spirv());
-        if let (Some(vs), Some(ps)) = (vs, ps)
-            && let Ok(gp) = vk.create_graphics_pipeline(
-                &vs.words,
-                &ps.words,
-                ash::vk::Format::R8G8B8A8_UNORM,
-                0,
-            )
-        {
-            tracing::info!(pipeline = ?this, "compiled Xbox VS+PS to Vulkan graphics pipeline");
-            vk.destroy_graphics_pipeline(gp);
-        } else if let Some(cs) = cs
-            && let Ok(cp) = vk.create_compute_pipeline(&cs.words, cs.storage_buffers)
-        {
-            tracing::info!(pipeline = ?this, "compiled Xbox CS to Vulkan compute pipeline");
-            vk.destroy_compute_pipeline(cp);
-        }
     }
     #[cfg(not(windows))]
     if let Ok(vk) = crate::vulkan::context() {
@@ -1070,16 +1036,22 @@ pub(crate) fn library_removal_note() -> String {
 
 /// Keeps compiled host pipelines, and the list of title pipelines to start
 /// early, in `dir` (a folder of the cache) across runs.
-#[cfg(windows)]
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
+    #[cfg(windows)]
     library::use_pipeline_cache(dir);
+    #[cfg(not(windows))]
+    crate::vulkan::set_pipeline_cache_dir(dir);
 }
 
 /// Saves the pipeline cache now if anything was added (at the end of a run).
-#[cfg(windows)]
 pub fn save_pipeline_cache() {
-    library::save(true);
-    known::flush();
+    #[cfg(windows)]
+    {
+        library::save(true);
+        known::flush();
+    }
+    #[cfg(not(windows))]
+    crate::vulkan::save_pipeline_cache();
 }
 
 #[cfg(test)]

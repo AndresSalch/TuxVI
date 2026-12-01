@@ -111,13 +111,15 @@ use):
 Tools and diagnostics:
 - `victory translate <shader file> --warm all --jobs N` translates every
   shader ahead of a run, on the processor only (about 4.5 to 6.5 minutes
-  here); the shader cache is keyed on the translator's version
-  (`victory_shader::TRANSLATOR_VERSION`, bumped with any change of what it
-  makes), so a new build starts warm unless the version moved. Entries an
-  earlier build of the same version made are served; `victory shaders`
-  translates them again and says how many came out different
-  (`VICTORY_SHADER_FRESH=1` does so in a run, `VICTORY_SHADER_KEY=source`
-  keys by the translator's source as before).
+  here); Windows caches host translations and Linux caches emitted SPIR-V
+  (including its descriptor metadata). Both are keyed on the translator's
+  version (`victory_shader::TRANSLATOR_VERSION`, bumped with any change of
+  what it makes) and translation settings. Windows can serve translations
+  from earlier builds of the same version; `victory shaders` refreshes those
+  and says how many came out different (`VICTORY_SHADER_FRESH=1` does so in
+  a run, `VICTORY_SHADER_KEY=source` keys by the translator's source as
+  before). Linux also persists Vulkan pipeline-cache data beside the shader
+  cache as pipelines are created.
 - Counters, all off or diagnostics-only: `VICTORY_WALLS_TRACE`,
   `VICTORY_CARD_ACCOUNTING`, and a census of the copies the texture sweep
   never lets go. (A counter of title bytes a copy-back was about to put back

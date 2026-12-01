@@ -89,6 +89,7 @@ pub mod shader_cache;
 #[cfg(windows)]
 mod shadow;
 pub mod signature;
+pub mod spirv_cache;
 mod switch;
 #[cfg(windows)]
 mod tdr;

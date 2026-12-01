@@ -1,19 +1,12 @@
+use super::VulkanContext;
 use anyhow::{Context, Result};
 use ash::vk;
-use std::sync::Mutex;
-
-use super::VulkanContext;
-
-static SUBMISSION_LOCK: Mutex<()> = Mutex::new(());
 
 impl VulkanContext {
     pub(crate) fn run_one_shot<F>(&self, record: F) -> Result<()>
     where
         F: FnOnce(&ash::Device, vk::CommandBuffer),
     {
-        let _submission = SUBMISSION_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
         let pool_info = vk::CommandPoolCreateInfo::default()
             .queue_family_index(self.graphics_family)
             .flags(vk::CommandPoolCreateFlags::TRANSIENT);
@@ -50,11 +43,17 @@ impl VulkanContext {
             let cmd_bufs = [cmd];
             let submit = vk::SubmitInfo::default().command_buffers(&cmd_bufs);
             // SAFETY: submitting recorded command buffer to graphics_queue with valid fence.
-            unsafe {
-                self.device
-                    .queue_submit(self.graphics_queue, &[submit], fence)
+            {
+                let _queue = self
+                    .graphics_queue_lock
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                unsafe {
+                    self.device
+                        .queue_submit(self.graphics_queue, &[submit], fence)
+                }
+                .context("submitting Vulkan command buffer")?;
             }
-            .context("submitting Vulkan command buffer")?;
             // SAFETY: waiting indefinitely for fence completion.
             unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX) }
                 .context("waiting for Vulkan fence")

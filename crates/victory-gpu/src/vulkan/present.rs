@@ -520,6 +520,10 @@ impl PresenterApp {
         let present_info = vk::PresentInfoKHR::default()
             .swapchains(&swapchains)
             .image_indices(&indices);
+        let _queue = context
+            .graphics_queue_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         match unsafe { loader.queue_present(context.graphics_queue, &present_info) } {
             Ok(true) => {
                 self.needs_resize = true;
@@ -640,6 +644,10 @@ impl PresenterApp {
         let present_info = vk::PresentInfoKHR::default()
             .swapchains(&swapchains)
             .image_indices(&indices);
+        let _queue = vk
+            .graphics_queue_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         match unsafe { sc_loader.queue_present(vk.graphics_queue, &present_info) } {
             Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                 self.needs_resize = true;
@@ -777,6 +785,10 @@ impl PresenterApp {
         let present_info = vk::PresentInfoKHR::default()
             .swapchains(&swapchains)
             .image_indices(&indices);
+        let _queue = vk
+            .graphics_queue_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         match unsafe { sc_loader.queue_present(vk.graphics_queue, &present_info) } {
             Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                 self.needs_resize = true;

@@ -90,8 +90,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
     }
     #[cfg(not(windows))]
     {
-        let _ = container;
-        Err("no host".into())
+        victory_gpu::spirv_cache::precompile(container)
     }
 }
 
@@ -118,8 +117,7 @@ pub fn warm_shader(container: &[u8]) -> Result<bool, String> {
     }
     #[cfg(not(windows))]
     {
-        let _ = container;
-        Err("no shader cache on this host".into())
+        victory_gpu::spirv_cache::precompile(container).map(|was_there| !was_there)
     }
 }
 
@@ -133,7 +131,10 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
         victory_gpu::shader_cache::use_shader_cache(dir);
     }
     #[cfg(not(windows))]
-    let _ = dir;
+    {
+        victory_gpu::pipeline::use_pipeline_cache(dir.with_file_name("pipelines"));
+        victory_gpu::spirv_cache::use_spirv_cache(dir);
+    }
 }
 
 pub(crate) fn module() -> HleModule {
