@@ -24,6 +24,8 @@
 //! before anything is written; a site whose bytes differ is left alone and
 //! said so (another build of the title).
 
+use std::ffi::c_void;
+
 /// The cells the stubs read, `#[repr(C)]` in `victory-gpu`: the heap's first
 /// byte, its length in bytes (0: none, nothing is marked), the map of slots
 /// (a byte each), the map of chunks (a byte for 128 slots).
@@ -31,6 +33,7 @@ pub const MARKS_LEN: usize = 32;
 
 /// A store of the title's to hook: the window's offset in the image, the
 /// store's offset in the window and its length, and the window's bytes.
+#[derive(Clone, Copy)]
 pub struct Site {
     pub window: usize,
     pub store: usize,
@@ -81,6 +84,98 @@ fn lea_of(store: &[u8]) -> Option<[u8; 4]> {
     Some([0x48 | u8::from(x) << 1 | u8::from(b), 0x8d, 0x04, sib])
 }
 
+const STUBS_LEN: usize = 64 << 10;
+
+fn jump(at: usize, to: usize) -> Option<[u8; 5]> {
+    let rel = i32::try_from(to as i64 - (at as i64 + 5)).ok()?;
+    let [a, b, c, d] = rel.to_le_bytes();
+    Some([0xe9, a, b, c, d])
+}
+
+#[cfg(windows)]
+fn near(at: usize) -> Option<usize> {
+    crate::console_insn::near(at)
+}
+
+#[cfg(target_os = "linux")]
+fn near(at: usize) -> Option<usize> {
+    let at = at & !0xffff;
+    for distance in (0x10_0000..0x7000_0000).step_by(0x10_0000) {
+        for place in [at.checked_sub(distance), at.checked_add(distance)]
+            .into_iter()
+            .flatten()
+        {
+            let mapped = unsafe {
+                libc::mmap(
+                    place as *mut c_void,
+                    STUBS_LEN,
+                    libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+                    -1,
+                    0,
+                )
+            };
+            if mapped != libc::MAP_FAILED {
+                return Some(mapped as usize);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+unsafe fn patch_site(at: usize, len: usize, jump: &[u8]) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let mut old = 0;
+    if unsafe { VirtualProtect(at as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
+        return false;
+    }
+    unsafe {
+        std::ptr::write_bytes(at as *mut u8, 0x90, len);
+        std::ptr::copy_nonoverlapping(jump.as_ptr(), at as *mut u8, jump.len());
+        VirtualProtect(at as *const _, len, old, &mut old);
+        FlushInstructionCache(GetCurrentProcess(), at as *const _, len);
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn patch_site(at: usize, len: usize, jump: &[u8]) -> bool {
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if page_size <= 0 {
+        return false;
+    }
+    let page_size = page_size as usize;
+    let start = at & !(page_size - 1);
+    let Some(end) = at.checked_add(len) else {
+        return false;
+    };
+    let Some(end) = end.checked_add(page_size - 1) else {
+        return false;
+    };
+    let end = end & !(page_size - 1);
+    let size = end - start;
+    if unsafe {
+        libc::mprotect(
+            start as *mut c_void,
+            size,
+            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+        )
+    } != 0
+    {
+        return false;
+    }
+    unsafe {
+        std::ptr::write_bytes(at as *mut u8, 0x90, len);
+        std::ptr::copy_nonoverlapping(jump.as_ptr(), at as *mut u8, jump.len());
+    }
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    unsafe { libc::mprotect(start as *mut c_void, size, libc::PROT_READ | libc::PROT_EXEC) == 0 }
+}
+
 /// The code at `to` for the store `store` at `at`: the store, the marks, back
 /// to `at + store.len()`.
 fn stub(store: &[u8], at: usize, to: usize, marks: usize) -> Option<Vec<u8>> {
@@ -101,7 +196,7 @@ fn stub(store: &[u8], at: usize, to: usize, marks: usize) -> Option<Vec<u8>> {
     out.extend([0x48, 0x8b, 0x4a, 0x18]); // mov rcx, [rdx+24]
     out.extend([0xc6, 0x04, 0x01, 0x01]); // mov byte [rcx+rax], 1
     out.extend([0x59, 0x5a, 0x58]); // pop rcx ; pop rdx ; pop rax
-    let back = crate::console_insn::jump(to + out.len(), at + store.len())?;
+    let back = jump(to + out.len(), at + store.len())?;
     out.extend(back);
     Some(out)
 }
@@ -124,9 +219,6 @@ pub enum Hooked {
 /// The image stays mapped and no thread runs its code yet; `marks` stays
 /// valid for as long as the image runs.
 pub unsafe fn apply(base: usize, size: usize, marks: usize, sites: &[Site]) -> Vec<Hooked> {
-    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut room: Option<(usize, usize)> = None;
     let mut out = Vec::new();
     for site in sites {
@@ -142,32 +234,26 @@ pub unsafe fn apply(base: usize, size: usize, marks: usize, sites: &[Site]) -> V
             }
             let at = window + site.store;
             if room.is_none() {
-                room = crate::console_insn::near(at).map(|place| (place, 0));
+                room = near(at).map(|place| (place, 0));
             }
             let Some((place, used)) = room.as_mut() else {
                 return Hooked::Failed("no room for code near the title's");
             };
             let to = *place + *used;
             let store = &site.bytes[site.store..site.store + site.len];
-            let (Some(body), Some(jump)) = (stub(store, at, to, marks), crate::console_insn::jump(at, to)) else {
+            let (Some(body), Some(jump)) = (stub(store, at, to, marks), jump(at, to)) else {
                 return Hooked::Failed("not a store of the expected form, or out of reach");
             };
-            if *used + body.len() > crate::console_insn::STUBS_LEN {
+            if *used + body.len() > STUBS_LEN {
                 return Hooked::Failed("no room for code near the title's");
             }
-            let mut old = 0;
-            // SAFETY: our own code memory, which nothing runs yet; then the
-            // store, whose page is made writable for it and put back, and
-            // which nothing runs either.
+            // SAFETY: the stub area and image remain mapped; nothing executes
+            // these bytes until all of the title's sites have been processed.
             unsafe {
                 std::ptr::copy_nonoverlapping(body.as_ptr(), to as *mut u8, body.len());
-                if VirtualProtect(at as *const _, site.len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-                    return Hooked::Failed("Windows would not make it writable");
-                }
-                std::ptr::write_bytes(at as *mut u8, 0x90, site.len);
-                std::ptr::copy_nonoverlapping(jump.as_ptr(), at as *mut u8, jump.len());
-                VirtualProtect(at as *const _, site.len, old, &mut old);
-                FlushInstructionCache(GetCurrentProcess(), at as *const _, site.len);
+            }
+            if !unsafe { patch_site(at, site.len, &jump) } {
+                return Hooked::Failed("could not make the title's code writable");
             }
             *used += body.len().next_multiple_of(16);
             Hooked::Done
@@ -210,8 +296,35 @@ mod tests {
         assert!(lea_of(&[0xc5, 0xfc, 0x10, 0x04, 0x31]).is_none());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_apply_patches_a_matching_site() {
+        let size = 0x1_0000;
+        // SAFETY: this test owns the fresh mapping and only applies a patch
+        // within its bounds.
+        unsafe {
+            let base = libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            assert_ne!(base, libc::MAP_FAILED);
+            let base = base as usize;
+            std::ptr::copy_nonoverlapping(SITES[0].bytes.as_ptr(), (base + 0x100) as *mut u8, SITES[0].bytes.len());
+            let site = [Site { window: 0x100, ..SITES[0] }];
+            let marks = [0u8; MARKS_LEN];
+            assert_eq!(apply(base, size, marks.as_ptr() as usize, &site), [Hooked::Done]);
+            assert_eq!(*((base + 0x100 + SITES[0].store) as *const u8), 0xe9);
+            libc::munmap(base as *mut c_void, size);
+        }
+    }
+
     /// The marks `victory-gpu` keeps, for a test.
     #[repr(C)]
+    #[cfg(windows)]
     struct Marks {
         start: u64,
         len: u64,
@@ -224,6 +337,7 @@ mod tests {
     /// are the same, and the slot and its chunk are marked when the table is
     /// in the heap, not otherwise.
     #[test]
+    #[cfg(windows)]
     fn a_hooked_site_stores_and_marks_its_slot() {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
         // mov to, from (64 bits)
@@ -300,6 +414,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn other_bytes_are_left_alone() {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
         // SAFETY: fresh memory of our own.

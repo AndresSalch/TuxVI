@@ -66,7 +66,7 @@ mod popwatch;
 mod port;
 #[cfg(windows)]
 mod port_cbv;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod port_descriptors;
 #[cfg(windows)]
 mod port_journal;

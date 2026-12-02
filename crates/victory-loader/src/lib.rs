@@ -25,7 +25,7 @@
 mod console_insn;
 #[cfg(windows)]
 pub mod crash;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod descriptor_sites;
 pub mod frame_rate;
 pub mod prepare;
@@ -64,6 +64,54 @@ pub mod crash_linux;
 pub use crash_linux::{locate, log_crash, log_crashes_to, note_title_output, report_crashes, save_on_crash};
 #[cfg(not(windows))]
 pub use linux::{BindReport, LoadedImage, MissingImport, WithTitleDlls, load, load_title_dll, load_title_dlls};
+
+/// Orders title DLLs so each loaded dependency is initialized before its
+/// dependents. Input and import order provide stable tie-breaking; active DFS
+/// back-edges are skipped to make dependency cycles deterministic.
+pub fn order_title_dlls(dlls: Vec<(String, LoadedImage)>) -> Vec<(String, LoadedImage)> {
+    fn visit(
+        index: usize,
+        dlls: &[(String, LoadedImage)],
+        by_name: &std::collections::HashMap<String, usize>,
+        states: &mut [u8],
+        order: &mut Vec<usize>,
+    ) {
+        if states[index] != 0 {
+            return;
+        }
+        states[index] = 1;
+        for module in dlls[index]
+            .1
+            .info()
+            .imports
+            .iter()
+            .chain(&dlls[index].1.info().delay_imports)
+        {
+            let dependency = module.dll.to_ascii_lowercase();
+            if let Some(&dependency_index) = by_name.get(&dependency) {
+                visit(dependency_index, dlls, by_name, states, order);
+            }
+        }
+        states[index] = 2;
+        order.push(index);
+    }
+
+    let mut by_name = std::collections::HashMap::with_capacity(dlls.len());
+    for (index, (name, _)) in dlls.iter().enumerate() {
+        by_name.entry(name.to_ascii_lowercase()).or_insert(index);
+    }
+    let mut states = vec![0; dlls.len()];
+    let mut order = Vec::with_capacity(dlls.len());
+    for index in 0..dlls.len() {
+        visit(index, &dlls, &by_name, &mut states, &mut order);
+    }
+
+    let mut dlls: Vec<_> = dlls.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .map(|index| dlls[index].take().expect("each DLL is ordered once"))
+        .collect()
+}
 
 /// `DLL_PROCESS_ATTACH`, for TLS callbacks.
 pub const DLL_PROCESS_ATTACH: u32 = 1;

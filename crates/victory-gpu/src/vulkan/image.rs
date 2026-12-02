@@ -11,10 +11,194 @@ pub(crate) struct VulkanImage {
     pub(crate) height: u32,
     pub(crate) format: vk::Format,
     aspect: vk::ImageAspectFlags,
+    array_layers: u32,
     pub(crate) layout: vk::ImageLayout,
 }
 
 impl VulkanImage {
+    fn readback_pixel_size(format: vk::Format) -> Option<u64> {
+        Some(match format {
+            vk::Format::R8G8B8A8_UNORM
+            | vk::Format::R8G8B8A8_SRGB
+            | vk::Format::B8G8R8A8_UNORM
+            | vk::Format::B8G8R8A8_SRGB
+            | vk::Format::R32_SFLOAT
+            | vk::Format::R32_UINT
+            | vk::Format::R32_SINT
+            | vk::Format::A2B10G10R10_UNORM_PACK32 => 4,
+            vk::Format::R8G8_UNORM => 2,
+            vk::Format::R8_UNORM => 1,
+            vk::Format::R32G32_SFLOAT => 8,
+            vk::Format::R32G32B32A32_SFLOAT
+            | vk::Format::R32G32B32A32_UINT
+            | vk::Format::R32G32B32A32_SINT => 16,
+            vk::Format::R16G16B16A16_SFLOAT => 8,
+            _ => return None,
+        })
+    }
+
+    fn half_to_f32(value: u16) -> f32 {
+        let sign = if value & 0x8000 == 0 { 1.0 } else { -1.0 };
+        let exponent = i32::from((value >> 10) & 0x1f);
+        let mantissa = u32::from(value & 0x03ff);
+        match exponent {
+            0 if mantissa == 0 => sign * 0.0,
+            0 => sign * (mantissa as f32) * 2.0f32.powi(-24),
+            0x1f if mantissa == 0 => sign * f32::INFINITY,
+            0x1f => f32::NAN,
+            _ => sign * (1.0 + mantissa as f32 / 1024.0) * 2.0f32.powi(exponent - 15),
+        }
+    }
+
+    fn rgba8(value: f32) -> u8 {
+        if value.is_nan() {
+            return 0;
+        }
+        (value.clamp(0.0, 1.0) * 255.0).round() as u8
+    }
+
+    fn linear_srgb8(value: f32) -> u8 {
+        let linear = value.clamp(0.0, 1.0);
+        let srgb = if linear <= 0.003_130_8 {
+            linear * 12.92
+        } else {
+            1.055 * linear.powf(1.0 / 2.4) - 0.055
+        };
+        Self::rgba8(srgb)
+    }
+
+    fn rgba_from_readback(format: vk::Format, source: &[u8]) -> Result<Vec<u8>> {
+        let pixel_size = Self::readback_pixel_size(format)
+            .ok_or_else(|| anyhow::anyhow!("no RGBA readback conversion for {format:?}"))?;
+        anyhow::ensure!(
+            source.len().is_multiple_of(pixel_size as usize),
+            "Vulkan image readback has a partial pixel"
+        );
+        match format {
+            vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB => Ok(source.to_vec()),
+            vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB => {
+                let mut rgba = source.to_vec();
+                for pixel in rgba.chunks_exact_mut(4) {
+                    pixel.swap(0, 2);
+                }
+                Ok(rgba)
+            }
+            vk::Format::A2B10G10R10_UNORM_PACK32 => {
+                let mut rgba = Vec::with_capacity(source.len());
+                for pixel in source.chunks_exact(4) {
+                    let value = u32::from_le_bytes(pixel.try_into().expect("4-byte pixel"));
+                    rgba.push((((value & 0x3ff) * 255 + 511) / 1023) as u8);
+                    rgba.push(((((value >> 10) & 0x3ff) * 255 + 511) / 1023) as u8);
+                    rgba.push(((((value >> 20) & 0x3ff) * 255 + 511) / 1023) as u8);
+                    rgba.push((((value >> 30) & 0x3) * 255 / 3) as u8);
+                }
+                Ok(rgba)
+            }
+            vk::Format::R16G16B16A16_SFLOAT => {
+                let mut rgba = Vec::with_capacity(source.len() / 2);
+                for pixel in source.chunks_exact(8) {
+                    let channels = std::array::from_fn::<_, 4, _>(|channel| {
+                        let start = channel * 2;
+                        Self::half_to_f32(u16::from_le_bytes([
+                            pixel[start],
+                            pixel[start + 1],
+                        ]))
+                    });
+                    for channel in &channels[..3] {
+                        rgba.push(Self::linear_srgb8(*channel));
+                    }
+                    rgba.push(Self::rgba8(channels[3]));
+                }
+                Ok(rgba)
+            }
+            vk::Format::R32G32B32A32_SFLOAT => {
+                let mut rgba = Vec::with_capacity(source.len() / 4);
+                for pixel in source.chunks_exact(16) {
+                    for channel in 0..3 {
+                        let start = channel * 4;
+                        rgba.push(Self::linear_srgb8(f32::from_le_bytes(
+                            pixel[start..start + 4].try_into().expect("4-byte channel"),
+                        )));
+                    }
+                    rgba.push(Self::rgba8(f32::from_le_bytes(
+                        pixel[12..16].try_into().expect("4-byte channel"),
+                    )));
+                }
+                Ok(rgba)
+            }
+            vk::Format::R32G32B32A32_UINT | vk::Format::R32G32B32A32_SINT => {
+                let mut rgba = Vec::with_capacity(source.len() / 4);
+                for pixel in source.chunks_exact(16) {
+                    for channel in pixel.chunks_exact(4) {
+                        let bytes = channel.try_into().expect("4-byte channel");
+                        let value = if format == vk::Format::R32G32B32A32_UINT {
+                            i64::from(u32::from_le_bytes(bytes))
+                        } else {
+                            i64::from(i32::from_le_bytes(bytes))
+                        };
+                        rgba.push(value.clamp(0, 255) as u8);
+                    }
+                }
+                Ok(rgba)
+            }
+            vk::Format::R32G32_SFLOAT => {
+                let mut rgba = Vec::with_capacity(source.len() * 2);
+                for pixel in source.chunks_exact(8) {
+                    for channel in 0..2 {
+                        let start = channel * 4;
+                        rgba.push(Self::linear_srgb8(f32::from_le_bytes(
+                            pixel[start..start + 4].try_into().expect("4-byte channel"),
+                        )));
+                    }
+                    rgba.extend_from_slice(&[0, 255]);
+                }
+                Ok(rgba)
+            }
+            vk::Format::R32_SFLOAT => {
+                let mut rgba = Vec::with_capacity(source.len() * 4);
+                for channel in source.chunks_exact(4) {
+                    rgba.extend_from_slice(&[
+                        Self::linear_srgb8(f32::from_le_bytes(
+                            channel.try_into().expect("4-byte channel"),
+                        )),
+                        0,
+                        0,
+                        255,
+                    ]);
+                }
+                Ok(rgba)
+            }
+            vk::Format::R32_UINT | vk::Format::R32_SINT => {
+                let mut rgba = Vec::with_capacity(source.len() * 4);
+                for channel in source.chunks_exact(4) {
+                    let bytes = channel.try_into().expect("4-byte channel");
+                    let value = if format == vk::Format::R32_UINT {
+                        i64::from(u32::from_le_bytes(bytes))
+                    } else {
+                        i64::from(i32::from_le_bytes(bytes))
+                    };
+                    rgba.extend_from_slice(&[value.clamp(0, 255) as u8, 0, 0, 255]);
+                }
+                Ok(rgba)
+            }
+            vk::Format::R8G8_UNORM => {
+                let mut rgba = Vec::with_capacity(source.len() * 2);
+                for pixel in source.chunks_exact(2) {
+                    rgba.extend_from_slice(&[pixel[0], pixel[1], 0, 255]);
+                }
+                Ok(rgba)
+            }
+            vk::Format::R8_UNORM => {
+                let mut rgba = Vec::with_capacity(source.len() * 4);
+                for &channel in source {
+                    rgba.extend_from_slice(&[channel, 0, 0, 255]);
+                }
+                Ok(rgba)
+            }
+            _ => unreachable!("readback format was checked above"),
+        }
+    }
+
     fn is_block_compressed(format: vk::Format) -> bool {
         matches!(
             format,
@@ -41,7 +225,60 @@ impl VulkanImage {
         height: u32,
         format: vk::Format,
     ) -> Result<Self> {
-        anyhow::ensure!(width > 0 && height > 0, "Vulkan image extent is empty");
+        Self::new_texture(
+            context,
+            width,
+            height,
+            1,
+            1,
+            vk::ImageType::TYPE_2D,
+            vk::ImageViewType::TYPE_2D,
+            format,
+        )
+    }
+
+    pub(crate) fn new_texture(
+        context: &VulkanContext,
+        width: u32,
+        height: u32,
+        depth: u32,
+        array_layers: u32,
+        image_type: vk::ImageType,
+        view_type: vk::ImageViewType,
+        format: vk::Format,
+    ) -> Result<Self> {
+        Self::new_texture_with_flags(
+            context,
+            width,
+            height,
+            depth,
+            array_layers,
+            image_type,
+            view_type,
+            format,
+            vk::ImageCreateFlags::empty(),
+        )
+    }
+
+    pub(crate) fn new_texture_with_flags(
+        context: &VulkanContext,
+        width: u32,
+        height: u32,
+        depth: u32,
+        array_layers: u32,
+        image_type: vk::ImageType,
+        view_type: vk::ImageViewType,
+        format: vk::Format,
+        flags: vk::ImageCreateFlags,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            width > 0 && height > 0 && depth > 0 && array_layers > 0,
+            "Vulkan image extent or layer count is empty"
+        );
+        anyhow::ensure!(
+            image_type != vk::ImageType::TYPE_3D || array_layers == 1,
+            "3D Vulkan images cannot have array layers"
+        );
         let aspect = match format {
             vk::Format::D16_UNORM | vk::Format::D32_SFLOAT => vk::ImageAspectFlags::DEPTH,
             vk::Format::D24_UNORM_S8_UINT | vk::Format::D32_SFLOAT_S8_UINT => {
@@ -66,15 +303,16 @@ impl VulkanImage {
                 | vk::ImageUsageFlags::STORAGE
         };
         let info = vk::ImageCreateInfo::default()
-            .image_type(vk::ImageType::TYPE_2D)
+            .flags(flags)
+            .image_type(image_type)
             .format(format)
             .extent(vk::Extent3D {
                 width,
                 height,
-                depth: 1,
+                depth,
             })
             .mip_levels(1)
-            .array_layers(1)
+            .array_layers(array_layers)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(usage)
@@ -109,14 +347,14 @@ impl VulkanImage {
         }
         let view_info = vk::ImageViewCreateInfo::default()
             .image(image)
-            .view_type(vk::ImageViewType::TYPE_2D)
+            .view_type(view_type)
             .format(format)
             .subresource_range(vk::ImageSubresourceRange {
                 aspect_mask: aspect,
                 base_mip_level: 0,
                 level_count: 1,
                 base_array_layer: 0,
-                layer_count: 1,
+                layer_count: array_layers,
             });
         let view = match unsafe { context.device.create_image_view(&view_info, None) } {
             Ok(view) => view,
@@ -136,6 +374,7 @@ impl VulkanImage {
             height,
             format,
             aspect,
+            array_layers,
             layout: vk::ImageLayout::UNDEFINED,
         })
     }
@@ -196,6 +435,41 @@ impl VulkanImage {
             unsafe { device.cmd_end_rendering(cmd) };
         })?;
         self.layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+        Ok(())
+    }
+
+    pub(crate) fn clear_zero(&mut self, context: &VulkanContext) -> Result<()> {
+        anyhow::ensure!(
+            self.aspect == vk::ImageAspectFlags::COLOR && !Self::is_block_compressed(self.format),
+            "zero clear requires an uncompressed color image"
+        );
+        let old_layout = self.layout;
+        context.run_one_shot(|device, cmd| {
+            self.transition(
+                device,
+                cmd,
+                old_layout,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+            );
+            unsafe {
+                device.cmd_clear_color_image(
+                    cmd,
+                    self.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &vk::ClearColorValue { float32: [0.0; 4] },
+                    &[vk::ImageSubresourceRange {
+                        aspect_mask: self.aspect,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: self.array_layers,
+                    }],
+                )
+            };
+        })?;
+        self.layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
         Ok(())
     }
 
@@ -324,6 +598,10 @@ impl VulkanImage {
         })?;
         self.layout = vk::ImageLayout::GENERAL;
         Ok(())
+    }
+
+    pub(crate) fn is_color_image(&self) -> bool {
+        self.aspect == vk::ImageAspectFlags::COLOR
     }
 
     pub(crate) fn draw_spirv(
@@ -616,23 +894,16 @@ impl VulkanImage {
     }
 
     pub(crate) fn readback_rgba(&mut self, context: &VulkanContext) -> Result<Vec<u8>> {
-        anyhow::ensure!(
-            matches!(
-                self.format,
-                vk::Format::R8G8B8A8_UNORM
-                    | vk::Format::R8G8B8A8_SRGB
-                    | vk::Format::B8G8R8A8_UNORM
-                    | vk::Format::B8G8R8A8_SRGB
-            ),
-            "RGBA readback requires an 8-bit RGBA image"
-        );
+        let pixel_size = Self::readback_pixel_size(self.format).ok_or_else(|| {
+            anyhow::anyhow!("no RGBA readback conversion for Vulkan format {:?}", self.format)
+        })?;
         let size = u64::from(self.width)
             .checked_mul(u64::from(self.height))
-            .and_then(|pixels| pixels.checked_mul(4))
+            .and_then(|pixels| pixels.checked_mul(pixel_size))
             .context("Vulkan image readback size overflow")?;
-        let mut pixels = vec![0u8; size as usize];
+        let mut source = vec![0u8; size as usize];
         let staging = context.import_host_buffer(
-            pixels.as_mut_ptr().cast(),
+            source.as_mut_ptr().cast(),
             size,
             vk::BufferUsageFlags::TRANSFER_DST,
         )?;
@@ -662,7 +933,7 @@ impl VulkanImage {
                 device.cmd_copy_image_to_buffer(
                     cmd,
                     self.image,
-                    self.layout,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                     staging.buffer,
                     &[region],
                 )
@@ -688,15 +959,7 @@ impl VulkanImage {
         context.destroy_host_buffer(staging);
         result?;
         self.layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
-        if matches!(
-            self.format,
-            vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB
-        ) {
-            for pixel in pixels.chunks_exact_mut(4) {
-                pixel.swap(0, 2);
-            }
-        }
-        Ok(pixels)
+        Self::rgba_from_readback(self.format, &source)
     }
 
     pub(crate) fn destroy(self, context: &VulkanContext) {
@@ -742,7 +1005,7 @@ impl VulkanImage {
                 base_mip_level: 0,
                 level_count: 1,
                 base_array_layer: 0,
-                layer_count: 1,
+                layer_count: self.array_layers,
             });
         unsafe {
             device.cmd_pipeline_barrier2(
@@ -756,6 +1019,95 @@ impl VulkanImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn converts_packed_and_float_vulkan_readbacks_to_rgba8() {
+        assert_eq!(
+            VulkanImage::rgba_from_readback(
+                vk::Format::A2B10G10R10_UNORM_PACK32,
+                &u32::MAX.to_le_bytes()
+            )
+            .unwrap(),
+            [255, 255, 255, 255]
+        );
+        assert_eq!(
+            VulkanImage::rgba_from_readback(
+                vk::Format::R16G16B16A16_SFLOAT,
+                &[0x00, 0x3c, 0x00, 0x38, 0x00, 0x00, 0x00, 0x3c]
+            )
+            .unwrap(),
+            [255, 188, 0, 255]
+        );
+        assert_eq!(
+            VulkanImage::rgba_from_readback(
+                vk::Format::B8G8R8A8_UNORM,
+                &[3, 2, 1, 4]
+            )
+            .unwrap(),
+            [1, 2, 3, 4]
+        );
+    }
+
+    #[test]
+    fn converts_added_dxgi_storage_formats_to_rgba8_readbacks() {
+        let rgba_f32 = [1.0f32, 0.5, 0.0, 1.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            VulkanImage::rgba_from_readback(vk::Format::R32G32B32A32_SFLOAT, &rgba_f32).unwrap(),
+            [255, 188, 0, 255]
+        );
+        let rgba_u32 = [0u32, 1, 255, 300]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            VulkanImage::rgba_from_readback(vk::Format::R32G32B32A32_UINT, &rgba_u32).unwrap(),
+            [0, 1, 255, 255]
+        );
+        let rgba_i32 = [-1i32, 2, 128, 255]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            VulkanImage::rgba_from_readback(vk::Format::R32G32B32A32_SINT, &rgba_i32).unwrap(),
+            [0, 2, 128, 255]
+        );
+        let rg_f32 = [1.0f32, 0.5]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            VulkanImage::rgba_from_readback(vk::Format::R32G32_SFLOAT, &rg_f32).unwrap(),
+            [255, 188, 0, 255]
+        );
+        assert_eq!(
+            VulkanImage::rgba_from_readback(
+                vk::Format::R32_SFLOAT,
+                &0.5f32.to_le_bytes()
+            )
+            .unwrap(),
+            [188, 0, 0, 255]
+        );
+        assert_eq!(
+            VulkanImage::rgba_from_readback(vk::Format::R32_UINT, &42u32.to_le_bytes()).unwrap(),
+            [42, 0, 0, 255]
+        );
+        assert_eq!(
+            VulkanImage::rgba_from_readback(vk::Format::R32_SINT, &(-42i32).to_le_bytes())
+                .unwrap(),
+            [0, 0, 0, 255]
+        );
+        assert_eq!(
+            VulkanImage::rgba_from_readback(vk::Format::R8G8_UNORM, &[12, 34]).unwrap(),
+            [12, 34, 0, 255]
+        );
+        assert_eq!(
+            VulkanImage::rgba_from_readback(vk::Format::R8_UNORM, &[56]).unwrap(),
+            [56, 0, 0, 255]
+        );
+    }
 
     #[test]
     fn clears_draws_and_reads_back_a_vulkan_render_target() {

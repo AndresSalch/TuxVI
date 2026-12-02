@@ -948,9 +948,64 @@ fn system_timestamp() -> u64 {
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(not(windows))]
+pub(crate) fn upcoming_frame() -> u64 {
+    FRAMES.load(Ordering::Relaxed) + 1
+}
+
+#[cfg(not(windows))]
+static HOST_DRAWN: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(windows))]
+static HOST_DISPATCHED: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(not(windows))]
+pub(crate) fn host_drew() {
+    HOST_DRAWN.fetch_add(1, Ordering::Relaxed);
+}
+
+#[cfg(not(windows))]
+pub(crate) fn host_dispatched() {
+    HOST_DISPATCHED.fetch_add(1, Ordering::Relaxed);
+}
+
+#[cfg(not(windows))]
+fn take_host_counts() -> (u64, u64) {
+    (
+        HOST_DRAWN.swap(0, Ordering::Relaxed),
+        HOST_DISPATCHED.swap(0, Ordering::Relaxed),
+    )
+}
+
 #[cfg(feature = "diagnostics")]
 pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
+}
+
+#[cfg(not(windows))]
+struct PresentPixelProbe {
+    format: u32,
+    vulkan_format: Option<ash::vk::Format>,
+    extent: (u64, u32),
+    rgba: Option<Vec<u8>>,
+}
+
+#[cfg(not(windows))]
+fn present_pixel_probe(
+    resource: This,
+) -> anyhow::Result<Option<PresentPixelProbe>> {
+    let Some((_, desc)) = crate::resource::texture_memory(resource) else {
+        return Ok(None);
+    };
+    let Some((format, vulkan_format)) = crate::resource::texture_formats(resource) else {
+        return Ok(None);
+    };
+    let rgba = crate::resource::readback_vulkan_texture(resource)?;
+    Ok(Some(PresentPixelProbe {
+        format,
+        vulkan_format,
+        extent: (desc.width, desc.height),
+        rgba,
+    }))
 }
 
 /// Shows the first plane's first resource in our window.
@@ -1004,7 +1059,7 @@ extern "win64" fn present(
             )
         };
         #[cfg(not(windows))]
-        let (drawn, dispatched) = (0, 0);
+        let (drawn, dispatched) = take_host_counts();
         tracing::info!(
             frame,
             draws,
@@ -1013,6 +1068,8 @@ extern "win64" fn present(
             dispatched,
             "frame presented (since the last line: draws and dispatches, and those run on the host)"
         );
+        #[cfg(not(windows))]
+        crate::list::report_skipped_vulkan_draws(frame);
         #[cfg(windows)]
         if frame >= 256 {
             let (hits, misses) = crate::shader_cache::counts();
@@ -1028,38 +1085,242 @@ extern "win64" fn present(
         }
     }
     #[cfg(not(windows))]
-    if planes > 0
-        && let Some(plane) = unsafe { plane_parameters.as_ref() }
-        && plane.count > 0
-        && !plane.resources.is_null()
     {
-        let res = unsafe { *plane.resources };
-        let directly_presented = match crate::resource::present_vulkan_texture(res) {
-            Ok(presented) => presented,
-            Err(error) => {
-                tracing::error!(%error, "direct Vulkan swapchain presentation failed");
-                false
-            }
+        let plane = if planes == 0 {
+            crate::vulkan::present::warn_present_skip("Present was called with zero planes");
+            None
+        } else if plane_parameters.is_null() {
+            crate::vulkan::present::warn_present_skip("Present plane parameter pointer is null");
+            None
+        } else {
+            // SAFETY: the title supplies at least `planes` plane descriptions.
+            Some(unsafe { &*plane_parameters })
         };
-        if !directly_presented
-            && let Some((ptr, desc)) = crate::resource::texture_memory(res)
-            && desc.width > 0
-            && desc.height > 0
-        {
-            match crate::resource::readback_vulkan_texture(res) {
-                Ok(Some(bytes)) => {
-                    crate::vulkan::present::present_rgba(desc.width as u32, desc.height, &bytes);
-                }
-                Ok(None) if !ptr.is_null() => {
-                    let len = (desc.width as usize) * (desc.height as usize) * 4;
-                    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-                    crate::vulkan::present::present_rgba(desc.width as u32, desc.height, bytes);
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::error!(%error, "reading back Vulkan present texture failed");
+        let plane_count = plane.map_or(0, |plane| plane.count);
+        let plane_resource = if let Some(plane) = plane {
+            if plane.count == 0 {
+                crate::vulkan::present::warn_present_skip(
+                    "the first Present plane has zero resources",
+                );
+                None
+            } else if plane.resources.is_null() {
+                crate::vulkan::present::warn_present_skip(
+                    "the first Present plane resource pointer is null",
+                );
+                None
+            } else {
+                // SAFETY: the plane declares at least one resource.
+                Some(unsafe { *plane.resources }).filter(|resource| !resource.is_null())
+            }
+        } else {
+            None
+        };
+
+        let last_target = crate::resource::take_vulkan_present_target();
+        let last_resource = last_target.as_ref().map(|target| target.this());
+        let res_is_null = plane_resource.is_none();
+        let has_vulkan_image =
+            plane_resource.is_some_and(crate::resource::has_vulkan_image);
+        static PIXEL_DIAGNOSTIC: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        let diagnose_pixels = (16..=32).contains(&frame) && PIXEL_DIAGNOSTIC.set(()).is_ok();
+        let mut res_probe = None;
+        let mut last_probe = None;
+        if diagnose_pixels {
+            if let Some(res) = plane_resource {
+                match present_pixel_probe(res) {
+                    Ok(probe) => res_probe = probe,
+                    Err(error) => {
+                        tracing::warn!(%error, "reading back Present plane for pixel diagnostics failed");
+                    }
                 }
             }
+            if let Some(last) = last_resource
+                && Some(last) != plane_resource
+            {
+                match present_pixel_probe(last) {
+                    Ok(probe) => last_probe = probe,
+                    Err(error) => {
+                        tracing::warn!(%error, "reading back retained target for pixel diagnostics failed");
+                    }
+                }
+            }
+        }
+        let byte_summary = |probe: Option<&PresentPixelProbe>| {
+            probe.and_then(|probe| {
+                probe.rgba.as_ref().map(|rgba| {
+                    let nonzero = rgba.iter().filter(|&&byte| byte != 0).count();
+                    let first_nonzero = rgba
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .filter(|(_, byte)| *byte != 0)
+                        .take(16)
+                        .collect::<Vec<_>>();
+                    let center = usize::try_from(probe.extent.0)
+                        .ok()
+                        .filter(|&width| width > 0)
+                        .and_then(|width| {
+                            let height = probe.extent.1 as usize;
+                            (height > 0)
+                                .then(|| (height / 2).checked_mul(width))
+                                .flatten()
+                                .and_then(|offset| offset.checked_add(width / 2))
+                                .and_then(|pixel| pixel.checked_mul(4))
+                        })
+                        .and_then(|offset| offset.checked_add(4).map(|end| (offset, end)))
+                        .and_then(|(start, end)| rgba.get(start..end))
+                        .map(|pixel| [pixel[0], pixel[1], pixel[2], pixel[3]]);
+                    (rgba.len(), nonzero, first_nonzero, center)
+                })
+            })
+        };
+        let res_summary = byte_summary(res_probe.as_ref());
+        let last_summary = byte_summary(last_probe.as_ref());
+        let res_is_zero = diagnose_pixels
+            && res_summary
+                .as_ref()
+                .is_some_and(|(_, nonzero, _, _)| *nonzero == 0);
+        let last_is_nonzero = diagnose_pixels
+            && last_summary
+                .as_ref()
+                .is_some_and(|(_, nonzero, _, _)| *nonzero > 0);
+        let black_plane_fallback = res_is_zero
+            && last_is_nonzero
+            && last_resource.is_some()
+            && last_resource != plane_resource;
+        let last_target_is_same_as_res =
+            last_resource.is_some() && last_resource == plane_resource;
+        let mut source = if black_plane_fallback {
+            last_resource
+        } else if plane_resource
+            .is_some_and(crate::resource::has_presentable_vulkan_image)
+        {
+            plane_resource
+        } else {
+            last_resource.or(plane_resource)
+        };
+        let mut used_fallback = black_plane_fallback || source != plane_resource;
+        let mut direct_result = if let Some(res) = source {
+            match crate::resource::present_vulkan_texture(res) {
+                Ok(result) => result,
+                Err(error) => {
+                    tracing::error!(%error, "direct Vulkan swapchain presentation failed");
+                    crate::vulkan::present::DirectPresentResult::NotCopied
+                }
+            }
+        } else {
+            crate::vulkan::present::warn_present_skip(
+                "Present has no plane resource or recently rendered Vulkan target",
+            );
+            crate::vulkan::present::DirectPresentResult::NotCopied
+        };
+        if direct_result != crate::vulkan::present::DirectPresentResult::Presented
+            && let Some(res) = last_resource
+            && Some(res) != source
+        {
+            source = Some(res);
+            used_fallback = true;
+            direct_result = match crate::resource::present_vulkan_texture(res) {
+                Ok(result) => result,
+                Err(error) => {
+                    tracing::error!(%error, "presenting the last Vulkan render target failed");
+                    crate::vulkan::present::DirectPresentResult::NotCopied
+                }
+            };
+        }
+        if direct_result == crate::vulkan::present::DirectPresentResult::CopiedButNotPresented {
+            crate::vulkan::present::warn_present_skip(
+                "Vulkan source was copied but swapchain presentation did not complete",
+            );
+        }
+        if direct_result != crate::vulkan::present::DirectPresentResult::Presented
+            && let Some(res) = source
+        {
+            match crate::resource::texture_memory(res) {
+                Some((ptr, desc)) if desc.width > 0 && desc.height > 0 => {
+                    used_fallback = true;
+                    match crate::resource::readback_vulkan_texture(res) {
+                        Ok(Some(bytes)) => {
+                            crate::vulkan::present::present_rgba(
+                                desc.width as u32,
+                                desc.height,
+                                &bytes,
+                            );
+                        }
+                        Ok(None) if !ptr.is_null() => {
+                            crate::vulkan::present::warn_present_skip(
+                                "Vulkan readback returned None; falling back to resource memory",
+                            );
+                            let len = (desc.width as usize) * (desc.height as usize) * 4;
+                            let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+                            crate::vulkan::present::present_rgba(
+                                desc.width as u32,
+                                desc.height,
+                                bytes,
+                            );
+                        }
+                        Ok(None) => {
+                            crate::vulkan::present::warn_present_skip(
+                                "Vulkan readback returned None and resource memory is null",
+                            );
+                        }
+                        Err(error) => {
+                            crate::vulkan::present::warn_present_skip(format!(
+                                "Vulkan texture readback failed: {error:#}"
+                            ));
+                            tracing::error!(%error, "reading back Vulkan present texture failed");
+                        }
+                    }
+                }
+                Some(_) => {
+                    crate::vulkan::present::warn_present_skip(
+                        "present resource has a zero width or height",
+                    );
+                }
+                None => {
+                    crate::vulkan::present::warn_present_skip(
+                        "present resource is not a readable texture",
+                    );
+                }
+            }
+        }
+        if diagnose_pixels {
+            let res_format = res_probe.as_ref().map(|probe| probe.format);
+            let res_vulkan_format = res_probe.as_ref().and_then(|probe| probe.vulkan_format);
+            let res_extent = res_probe.as_ref().map(|probe| probe.extent);
+            let last_format = last_probe.as_ref().map(|probe| probe.format);
+            let last_vulkan_format = last_probe.as_ref().and_then(|probe| probe.vulkan_format);
+            let last_extent = last_probe.as_ref().map(|probe| probe.extent);
+            tracing::info!(
+                planes,
+                plane_count,
+                res_is_null,
+                res_ptr = ?plane_resource,
+                has_vulkan_image,
+                used_fallback,
+                black_plane_fallback,
+                selected_source_ptr = ?source,
+                direct_presented = direct_result == crate::vulkan::present::DirectPresentResult::Presented,
+                direct_copied = direct_result != crate::vulkan::present::DirectPresentResult::NotCopied,
+                res_format = ?res_format,
+                res_vulkan_format = ?res_vulkan_format,
+                res_extent = ?res_extent,
+                res_total_byte_count = ?res_summary.as_ref().map(|summary| summary.0),
+                res_nonzero_byte_count = ?res_summary.as_ref().map(|summary| summary.1),
+                res_first_16_nonzero_bytes = ?res_summary.as_ref().map(|summary| &summary.2),
+                res_center_pixel_rgba = ?res_summary.as_ref().and_then(|summary| summary.3),
+                last_rendered_target_ptr = ?last_resource,
+                last_rendered_target_is_same_as_res = last_target_is_same_as_res,
+                last_rendered_target_probe_ptr = ?last_resource.filter(|last| Some(*last) != plane_resource),
+                last_rendered_target_format = ?last_format,
+                last_rendered_target_vulkan_format = ?last_vulkan_format,
+                last_rendered_target_extent = ?last_extent,
+                last_rendered_target_total_byte_count = ?last_summary.as_ref().map(|summary| summary.0),
+                last_rendered_target_nonzero_byte_count = ?last_summary.as_ref().map(|summary| summary.1),
+                last_rendered_target_center_pixel_rgba = ?last_summary.as_ref().and_then(|summary| summary.3),
+                swapchain_extent = ?crate::vulkan::present::swapchain_extent(),
+                "Vulkan presentation source and pixel diagnostics"
+            );
         }
     }
     #[cfg(windows)]

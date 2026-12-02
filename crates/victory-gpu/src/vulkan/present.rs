@@ -2,7 +2,7 @@ use super::shader::GraphicsPipeline;
 use anyhow::Result;
 use ash::vk;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
@@ -10,10 +10,10 @@ use winit::dpi::PhysicalSize;
 use winit::event::{
     DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent,
 };
-use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::platform::wayland::EventLoopBuilderExtWayland;
-use winit::platform::x11::EventLoopBuilderExtX11;
+use winit::platform::wayland::{EventLoopBuilderExtWayland, WindowAttributesExtWayland};
+use winit::platform::x11::{EventLoopBuilderExtX11, WindowAttributesExtX11};
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::window::{Window, WindowAttributes, WindowId};
 
@@ -25,6 +25,12 @@ static MOUSE_DX: AtomicI32 = AtomicI32::new(0);
 static MOUSE_DY: AtomicI32 = AtomicI32::new(0);
 static MOUSE_WHEEL_X: AtomicI32 = AtomicI32::new(0);
 static MOUSE_WHEEL_Y: AtomicI32 = AtomicI32::new(0);
+static SWAPCHAIN_EXTENT: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn swapchain_extent() -> (u32, u32) {
+    let extent = SWAPCHAIN_EXTENT.load(Ordering::Relaxed);
+    ((extent >> 32) as u32, extent as u32)
+}
 
 pub fn pressed_virtual_keys() -> Vec<u8> {
     (1u8..=254u8)
@@ -123,11 +129,31 @@ enum PresentRequest {
         response: SyncSender<DirectPresentResult>,
     },
 }
+#[derive(Debug)]
+enum PresenterEvent {
+    Wake,
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DirectPresentResult {
     NotCopied,
     Presented,
     CopiedButNotPresented,
+}
+
+pub(crate) fn warn_present_skip(reason: impl Into<String>) {
+    let reason = reason.into();
+    static REASONS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    let first = {
+        let mut reasons = REASONS
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reasons.len() < 32 && reasons.insert(reason.clone())
+    };
+    if first {
+        tracing::warn!(reason = %reason, "Vulkan frame presentation is falling back or being skipped");
+    }
 }
 struct PresenterApp {
     rx: Option<std::sync::mpsc::Receiver<PresentRequest>>,
@@ -136,6 +162,7 @@ struct PresenterApp {
     pos_x: f32,
     pos_y: f32,
     window: Option<Window>,
+    has_presented_frame: bool,
     surface: vk::SurfaceKHR,
     swapchain: vk::SwapchainKHR,
     swapchain_format: vk::Format,
@@ -154,6 +181,7 @@ impl PresenterApp {
             pos_x: 0.0,
             pos_y: 0.0,
             window: None,
+            has_presented_frame: false,
             surface: vk::SurfaceKHR::null(),
             swapchain: vk::SwapchainKHR::null(),
             swapchain_format: vk::Format::B8G8R8A8_UNORM,
@@ -270,6 +298,10 @@ impl PresenterApp {
             self.swapchain = swapchain;
             self.swapchain_format = chosen.format;
             self.extent = extent;
+            SWAPCHAIN_EXTENT.store(
+                (u64::from(extent.width) << 32) | u64::from(extent.height),
+                Ordering::Relaxed,
+            );
             self.needs_resize = false;
         }
     }
@@ -346,16 +378,33 @@ impl PresenterApp {
             || width == 0
             || height == 0
         {
+            if self.swapchain == vk::SwapchainKHR::null() || self.images.is_empty() {
+                warn_present_skip("swapchain is unavailable");
+            }
+            if old_layout == vk::ImageLayout::UNDEFINED {
+                warn_present_skip("present source image layout is UNDEFINED");
+            }
+            if width == 0 || height == 0 {
+                warn_present_skip(format!("present source has empty extent {width}x{height}"));
+            }
             return DirectPresentResult::NotCopied;
         }
-        let Ok(context) = super::context() else {
-            return DirectPresentResult::NotCopied;
+        let context = match super::context() {
+            Ok(context) => context,
+            Err(error) => {
+                warn_present_skip(format!("Vulkan context unavailable: {error:#}"));
+                return DirectPresentResult::NotCopied;
+            }
         };
         if width > i32::MAX as u32
             || height > i32::MAX as u32
             || self.extent.width > i32::MAX as u32
             || self.extent.height > i32::MAX as u32
         {
+            warn_present_skip(format!(
+                "present extent exceeds Vulkan blit bounds: source={width}x{height}, swapchain={}x{}",
+                self.extent.width, self.extent.height
+            ));
             return DirectPresentResult::NotCopied;
         }
         let format_properties = unsafe {
@@ -380,10 +429,21 @@ impl PresenterApp {
                     .optimal_tiling_features
                     .contains(vk::FormatFeatureFlags::BLIT_DST))
         {
+            warn_present_skip(format!(
+                "blit unsupported: source={format:?} swapchain={:?} same_extent={same_extent} same_format={same_format} source_blit_src={} swapchain_blit_dst={}",
+                self.swapchain_format,
+                format_properties
+                    .optimal_tiling_features
+                    .contains(vk::FormatFeatureFlags::BLIT_SRC),
+                swapchain_properties
+                    .optimal_tiling_features
+                    .contains(vk::FormatFeatureFlags::BLIT_DST)
+            ));
             return DirectPresentResult::NotCopied;
         }
         let loader = ash::khr::swapchain::Device::new(&context.instance, &context.device);
         let Some(index) = self.acquire_swapchain_image(context, &loader) else {
+            warn_present_skip("could not acquire a swapchain image");
             return DirectPresentResult::NotCopied;
         };
         let dst = self.images[index as usize];
@@ -531,6 +591,7 @@ impl PresenterApp {
             }
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                 self.needs_resize = true;
+                warn_present_skip("swapchain became out of date before presentation");
                 DirectPresentResult::CopiedButNotPresented
             }
             Ok(false) => DirectPresentResult::Presented,
@@ -541,7 +602,7 @@ impl PresenterApp {
         }
     }
 
-    fn blit_frame(&mut self, frame: &PresentFrame) {
+    fn blit_frame(&mut self, frame: &PresentFrame) -> bool {
         if self.needs_resize {
             if let Some(w) = &self.window {
                 let sz = w.inner_size();
@@ -549,12 +610,20 @@ impl PresenterApp {
             }
         }
         if self.swapchain == vk::SwapchainKHR::null() || self.images.is_empty() {
-            return;
+            warn_present_skip("RGBA frame has no available swapchain");
+            return false;
         }
-        let Ok(vk) = super::context() else { return };
+        let vk = match super::context() {
+            Ok(vk) => vk,
+            Err(error) => {
+                warn_present_skip(format!("Vulkan context unavailable for RGBA frame: {error:#}"));
+                return false;
+            }
+        };
         let sc_loader = ash::khr::swapchain::Device::new(&vk.instance, &vk.device);
         let Some(idx) = self.acquire_swapchain_image(vk, &sc_loader) else {
-            return;
+            warn_present_skip("could not acquire a swapchain image for RGBA frame");
+            return false;
         };
         let dst_img = self.images[idx as usize];
         let mut converted;
@@ -570,18 +639,22 @@ impl PresenterApp {
         } else {
             &frame.rgba
         };
-        let Ok(staging) = vk.import_host_buffer(
+        let staging = match vk.import_host_buffer(
             upload_bytes.as_ptr() as *mut _,
             upload_bytes.len() as u64,
             vk::BufferUsageFlags::TRANSFER_SRC,
-        ) else {
-            return;
+        ) {
+            Ok(staging) => staging,
+            Err(error) => {
+                warn_present_skip(format!("could not stage RGBA fallback frame: {error:#}"));
+                return false;
+            }
         };
         let (w, h) = (
             frame.width.min(self.extent.width),
             frame.height.min(self.extent.height),
         );
-        let _ = vk.run_one_shot(|dev, cmd| {
+        let copied = vk.run_one_shot(|dev, cmd| {
             let range = vk::ImageSubresourceRange::default()
                 .aspect_mask(vk::ImageAspectFlags::COLOR)
                 .level_count(1)
@@ -639,6 +712,10 @@ impl PresenterApp {
             };
         });
         vk.destroy_host_buffer(staging);
+        if let Err(error) = copied {
+            tracing::error!(%error, "copying RGBA frame to the swapchain failed");
+            return false;
+        }
         let swapchains = [self.swapchain];
         let indices = [idx];
         let present_info = vk::PresentInfoKHR::default()
@@ -649,10 +726,45 @@ impl PresenterApp {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         match unsafe { sc_loader.queue_present(vk.graphics_queue, &present_info) } {
-            Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                self.needs_resize = true;
+            Ok(suboptimal) => {
+                self.has_presented_frame = true;
+                if suboptimal {
+                    self.needs_resize = true;
+                }
+                true
             }
-            _ => {}
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                self.needs_resize = true;
+                false
+            }
+            Err(error) => {
+                tracing::error!(%error, "presenting RGBA frame failed");
+                false
+            }
+        }
+    }
+    fn present_black_frame(&mut self) {
+        let (width, height) = (self.extent.width.max(1), self.extent.height.max(1));
+        let Some(byte_len) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+        else {
+            tracing::error!(width, height, "black presenter frame size overflow");
+            return;
+        };
+        let mut rgba = Vec::new();
+        if rgba.try_reserve_exact(byte_len).is_err() {
+            tracing::error!(width, height, "allocating black presenter frame failed");
+            return;
+        }
+        rgba.resize(byte_len, 0);
+        let frame = PresentFrame {
+            width,
+            height,
+            rgba,
+        };
+        if !self.blit_frame(&frame) {
+            warn_present_skip("could not present the startup black frame");
         }
     }
     fn render_demo_frame(&mut self) {
@@ -796,8 +908,45 @@ impl PresenterApp {
             _ => {}
         }
     }
+
+    fn drain_present_requests(&mut self) {
+        if let Some(rx) = self.rx.take() {
+            while let Ok(request) = rx.try_recv() {
+                match request {
+                    PresentRequest::Rgba(frame) => {
+                        if !self.blit_frame(&frame) {
+                            warn_present_skip("RGBA fallback frame could not reach the swapchain");
+                        }
+                    }
+                    PresentRequest::VulkanImage {
+                        image,
+                        layout,
+                        format,
+                        width,
+                        height,
+                        response,
+                    } => {
+                        let result =
+                            self.blit_vulkan_image(image, layout, format, width, height);
+                        if result == DirectPresentResult::Presented {
+                            self.has_presented_frame = true;
+                        }
+                        let _ = response.send(result);
+                    }
+                }
+            }
+            self.rx = Some(rx);
+        }
+    }
 }
-impl ApplicationHandler for PresenterApp {
+impl ApplicationHandler<PresenterEvent> for PresenterApp {
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: PresenterEvent) {
+        self.drain_present_requests();
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -805,14 +954,21 @@ impl ApplicationHandler for PresenterApp {
         let attrs = WindowAttributes::default()
             .with_title("TuxVI - Vulkan Presenter")
             .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 720.0));
+        let attrs = WindowAttributesExtWayland::with_name(
+            attrs,
+            "victory".to_owned(),
+            "victory".to_owned(),
+        );
+        let attrs =
+            WindowAttributesExtX11::with_name(attrs, "victory".to_owned(), "victory".to_owned());
         let Ok(win) = event_loop.create_window(attrs) else {
             return;
         };
         self.init_surface(&win);
         if self.demo_mode {
             self.render_demo_frame();
-            win.request_redraw();
         }
+        win.request_redraw();
         self.window = Some(win);
     }
     fn device_event(&mut self, _el: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
@@ -823,6 +979,7 @@ impl ApplicationHandler for PresenterApp {
     }
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
+            WindowEvent::CloseRequested if !self.demo_mode => std::process::exit(0),
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Focused(false) => {
                 for k in &KEY_DOWN {
@@ -890,6 +1047,11 @@ impl ApplicationHandler for PresenterApp {
                     w.request_redraw();
                 }
             }
+            WindowEvent::RedrawRequested
+                if !self.demo_mode && !self.has_presented_frame =>
+            {
+                self.present_black_frame();
+            }
             WindowEvent::RedrawRequested if self.demo_mode => {
                 self.render_demo_frame();
                 if let Some(w) = &self.window {
@@ -899,26 +1061,17 @@ impl ApplicationHandler for PresenterApp {
             _ => {}
         }
     }
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(rx) = self.rx.take() {
-            while let Ok(request) = rx.try_recv() {
-                match request {
-                    PresentRequest::Rgba(frame) => self.blit_frame(&frame),
-                    PresentRequest::VulkanImage {
-                        image,
-                        layout,
-                        format,
-                        width,
-                        height,
-                        response,
-                    } => {
-                        let _ = response
-                            .send(self.blit_vulkan_image(image, layout, format, width, height));
-                    }
-                }
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.demo_mode {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(250),
+            ));
+            if !self.has_presented_frame && let Some(window) = &self.window {
+                window.request_redraw();
             }
-            self.rx = Some(rx);
-        } else if self.demo_mode {
+        }
+        self.drain_present_requests();
+        if self.rx.is_none() && self.demo_mode {
             std::thread::sleep(Duration::from_millis(16));
             if let Some(w) = &self.window {
                 w.request_redraw();
@@ -927,6 +1080,7 @@ impl ApplicationHandler for PresenterApp {
     }
 }
 static PRESENTER: OnceLock<SyncSender<PresentRequest>> = OnceLock::new();
+static PRESENTER_PROXY: OnceLock<EventLoopProxy<PresenterEvent>> = OnceLock::new();
 
 fn presenter_sender() -> &'static SyncSender<PresentRequest> {
     PRESENTER.get_or_init(|| {
@@ -934,12 +1088,18 @@ fn presenter_sender() -> &'static SyncSender<PresentRequest> {
         std::thread::Builder::new()
             .name("victory-present".into())
             .spawn(move || {
-                let mut b = EventLoop::builder();
+                let mut b = EventLoop::<PresenterEvent>::with_user_event();
                 EventLoopBuilderExtWayland::with_any_thread(&mut b, true);
                 EventLoopBuilderExtX11::with_any_thread(&mut b, true);
-                if let Ok(el) = b.build() {
-                    let mut app = PresenterApp::new(Some(rx), false);
-                    let _ = el.run_app(&mut app);
+                match b.build() {
+                    Ok(el) => {
+                        let _ = PRESENTER_PROXY.set(el.create_proxy());
+                        let mut app = PresenterApp::new(Some(rx), false);
+                        let _ = el.run_app(&mut app);
+                    }
+                    Err(error) => {
+                        warn_present_skip(format!("could not initialize presenter event loop: {error}"));
+                    }
                 }
             })
             .expect("spawning victory-present thread");
@@ -947,12 +1107,24 @@ fn presenter_sender() -> &'static SyncSender<PresentRequest> {
     })
 }
 
+fn wake_presenter() {
+    if let Some(proxy) = PRESENTER_PROXY.get()
+        && let Err(error) = proxy.send_event(PresenterEvent::Wake)
+    {
+        warn_present_skip(format!("could not wake Vulkan presenter event loop: {error}"));
+    }
+}
+
 pub(crate) fn present_rgba(width: u32, height: u32, rgba: &[u8]) {
-    let _ = presenter_sender().try_send(PresentRequest::Rgba(PresentFrame {
+    if let Err(error) = presenter_sender().try_send(PresentRequest::Rgba(PresentFrame {
         width,
         height,
         rgba: rgba.to_vec(),
-    }));
+    })) {
+        warn_present_skip(format!("could not queue RGBA fallback frame: {error}"));
+    } else {
+        wake_presenter();
+    }
 }
 
 pub(crate) fn present_vulkan_image(
@@ -974,13 +1146,21 @@ pub(crate) fn present_vulkan_image(
         })
         .is_err()
     {
+        warn_present_skip("Vulkan presenter thread is unavailable");
         return DirectPresentResult::NotCopied;
     }
-    result.recv().unwrap_or(DirectPresentResult::NotCopied)
+    wake_presenter();
+    match result.recv_timeout(Duration::from_millis(250)) {
+        Ok(result) => result,
+        Err(error) => {
+            warn_present_skip(format!("Vulkan presentation response was not received: {error}"));
+            DirectPresentResult::NotCopied
+        }
+    }
 }
 pub fn run_window_test() -> Result<()> {
     let _ = super::context()?;
-    let el = EventLoop::new()?;
+    let el = EventLoop::<PresenterEvent>::with_user_event().build()?;
     let mut app = PresenterApp::new(None, true);
     el.run_app(&mut app)?;
     Ok(())

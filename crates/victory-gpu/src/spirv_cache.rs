@@ -6,7 +6,7 @@ use victory_pipeline::{Cache, Converter};
 use victory_shader::emit::spirv::{SpirvDescriptor, SpirvDescriptorKind, SpirvShader};
 use victory_shader::{HwStage, resource::Role};
 
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 9;
 const MAGIC: &[u8; 4] = b"VSP1";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
@@ -157,6 +157,10 @@ fn encode(shader: &SpirvShader) -> Vec<u8> {
             SpirvDescriptorKind::SampledImage2dArray => 5,
             SpirvDescriptorKind::StorageImage2d => 6,
             SpirvDescriptorKind::Sampler => 7,
+            SpirvDescriptorKind::StorageImage1d => 8,
+            SpirvDescriptorKind::StorageImage3d => 9,
+            SpirvDescriptorKind::StorageImage1dArray => 10,
+            SpirvDescriptorKind::StorageImage2dArray => 11,
         };
         for value in [
             role,
@@ -167,6 +171,11 @@ fn encode(shader: &SpirvShader) -> Vec<u8> {
         ] {
             word(&mut out, value);
         }
+    }
+    word(&mut out, shader.fallback_instructions.len() as u32);
+    for fallback in &shader.fallback_instructions {
+        word(&mut out, fallback.len() as u32);
+        out.extend_from_slice(fallback.as_bytes());
     }
     out
 }
@@ -239,6 +248,10 @@ fn decode(bytes: &[u8]) -> Option<SpirvShader> {
             5 => SpirvDescriptorKind::SampledImage2dArray,
             6 => SpirvDescriptorKind::StorageImage2d,
             7 => SpirvDescriptorKind::Sampler,
+            8 => SpirvDescriptorKind::StorageImage1d,
+            9 => SpirvDescriptorKind::StorageImage3d,
+            10 => SpirvDescriptorKind::StorageImage1dArray,
+            11 => SpirvDescriptorKind::StorageImage2dArray,
             _ => return None,
         };
         descriptors.push(SpirvDescriptor {
@@ -250,12 +263,27 @@ fn decode(bytes: &[u8]) -> Option<SpirvShader> {
             kind,
         });
     }
+    let fallback_count = reader.word()? as usize;
+    if fallback_count > reader.bytes.len().saturating_sub(reader.offset) / 4 {
+        return None;
+    }
+    let mut fallback_instructions = Vec::with_capacity(fallback_count);
+    for _ in 0..fallback_count {
+        let length = reader.word()? as usize;
+        let end = reader.offset.checked_add(length)?;
+        let fallback = std::str::from_utf8(reader.bytes.get(reader.offset..end)?)
+            .ok()?
+            .to_owned();
+        reader.offset = end;
+        fallback_instructions.push(fallback);
+    }
     (reader.offset == bytes.len()).then_some(SpirvShader {
         stage,
         words,
         descriptors,
         storage_buffers,
         group_size,
+        fallback_instructions,
     })
 }
 
@@ -274,10 +302,11 @@ mod tests {
                 static_sampler: false,
                 set: 1,
                 binding: 4,
-                kind: SpirvDescriptorKind::StorageImage2d,
+                kind: SpirvDescriptorKind::StorageImage3d,
             }],
             storage_buffers: 0,
             group_size: (8, 4, 1),
+            fallback_instructions: vec!["0x10: v_cmp_eq_u32".to_owned()],
         }
     }
 

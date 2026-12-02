@@ -140,7 +140,12 @@ pub fn run(
         Console::SeriesS => victory_hle::console::Console::SeriesS,
     });
     println!("console        {}", victory_hle::console::current().name());
-    let dlls = victory_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
+    let dlls = victory_loader::order_title_dlls(victory_loader::load_title_dlls(
+        image.info(),
+        title_dir,
+        &images,
+        &wanted,
+    )?);
     for (name, dll) in &dlls {
         println!("title dll      {name} at {:#x}", dll.base());
         victory_hle::runtime::set_image_path(dll.base(), &title_dir.join(name));
@@ -204,7 +209,7 @@ pub fn run(
     }
     // Renderer port #2 (VICTORY_PORT_DESCRIPTORS=1): the title's stores of
     // descriptor records tell the layer their slots.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     if execute && victory_hle::port_descriptors::on() {
         use victory_loader::descriptor_sites::{Hooked, SITES, apply};
         let size = image.info().size_of_image as usize;
@@ -229,7 +234,6 @@ pub fn run(
     // clock ticks at that interval (victory-gpu), and the title is given
     // the matching rate in place of its setting's 30 (VICTORY_TITLE_FPS
     // overrides it; `off` leaves the title alone).
-    #[cfg(windows)]
     if execute && let Some(ms) = victory_loader::frame_rate::asked_interval_ms() {
         use victory_loader::frame_rate::{Patched, SITES, apply, title_interval_us, title_rate};
         let asked = std::env::var("VICTORY_TITLE_FPS").ok();
@@ -253,7 +257,10 @@ pub fn run(
     // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
     // VICTORY_UPSCALER; each off without it).
     #[cfg(windows)]
-    if execute && fsr.is_none() {
+    let apply_resolution = fsr.is_none();
+    #[cfg(not(windows))]
+    let apply_resolution = true;
+    if execute && apply_resolution {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
@@ -502,12 +509,12 @@ impl LateDlls {
             let new = {
                 let mut mapped = self.mapped.lock().unwrap_or_else(|e| e.into_inner());
                 let wanted = |dll: &str| title_dll(&self.host, dll) && image_named(dll).is_none();
-                let new = victory_loader::load_title_dll(
+                let new = victory_loader::order_title_dlls(victory_loader::load_title_dll(
                     file,
                     &self.title_dir,
                     &self.cache_dir,
                     &wanted,
-                )?;
+                )?);
                 let hle = victory_hle::HleResolver::new(self.host.clone());
                 let old = victory_loader::WithTitleDlls {
                     inner: &hle,

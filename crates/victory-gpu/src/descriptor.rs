@@ -1652,6 +1652,20 @@ pub(crate) extern "win64" fn create_cbv(_: This, desc: *const [u32; 4], handle: 
     if let Some([lo, hi, size, _]) = words(desc) {
         let address = u64::from(lo) | u64::from(hi) << 32;
         record(handle, View::Constant(address, size));
+        #[cfg(not(windows))]
+        if size == 96 {
+            static REPORTED: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            if REPORTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
+                tracing::info!(
+                    handle = format_args!("{handle:#x}"),
+                    address = format_args!("{address:#x}"),
+                    size,
+                    resource = ?crate::resource::buffer_at_address(address, u64::from(size)),
+                    "96-byte CBV descriptor created"
+                );
+            }
+        }
     }
 }
 

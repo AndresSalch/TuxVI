@@ -364,57 +364,338 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
     }
 }
 
-/// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
-/// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
-/// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
-/// object `out` names and draws with it; on failure it goes without that
-/// pipeline, silently. What the descriptions hold is not known: the calls
-/// fail as they always did, with `out` null, and the first ones log the
-/// description's words and what its first word points at, so that the two
-/// methods can be written.
-/// shortcut: not implemented. Answering `S_OK` here without making the
-/// pipeline would hand the title whatever its stack held as an object.
-extern "win64" fn unknown_pipeline<const SLOT: usize>(
-    _: This,
+/// The Xbox call at 0x1c8 carries the standard graphics-PSO header and the
+/// full graphics description (including its input-layout field at +536).
+extern "win64" fn create_graphics_pipeline_slot(
+    this: This,
     desc: *const u8,
-    _iid: *const Iid,
+    iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static CALLS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
-    let calls = CALLS[usize::from(SLOT == 0x218)].fetch_add(1, Ordering::Relaxed) + 1;
-    if !out.is_null() {
-        // SAFETY: the title's out pointer (a local of its own).
-        unsafe { *out = std::ptr::null() };
+    pipeline::create_graphics(this, desc.cast(), iid, out)
+}
+
+/// The Xbox call at 0x218 starts with a root signature and bytecode pair.
+/// Its remaining payload is a GDK-specific record set, not a standard
+/// compute-PSO description; the host pipeline currently consumes the prefix.
+extern "win64" fn create_compute_pipeline_slot(
+    this: This,
+    desc: *const u8,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static REPORTED_SUCCESS: AtomicBool = AtomicBool::new(false);
+        static REPORTED_FALLBACK: AtomicBool = AtomicBool::new(false);
+        if let Some((root, fspx)) = xbox_compute_fspx(desc) {
+            if !REPORTED_SUCCESS.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    descriptor = format_args!("{:#x}", desc as usize),
+                    fspx_bytes = fspx.len(),
+                    "assembled GDK compute shader as FSPX"
+                );
+            }
+            return pipeline::create_compute_fspx(root, &fspx, iid, out);
+        }
+        if !REPORTED_FALLBACK.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                descriptor = format_args!("{:#x}", desc as usize),
+                fields = ?read_process_words(desc as usize, 9),
+                "GDK compute descriptor did not match the observed FSPX layout"
+            );
+        }
     }
-    if calls <= 4 || calls.is_power_of_two() {
-        // Sixteen 64-bit words at `at`, read through the kernel: neither
-        // pointer is known to be mapped.
-        #[cfg(windows)]
-        let words = |at: usize| -> Option<Vec<u64>> {
-            let mut bytes = [0u8; 128];
-            (at != 0 && crate::host::read_into(at as *const u8, &mut bytes)).then(|| {
-                bytes
-                    .as_chunks::<8>()
-                    .0
-                    .iter()
-                    .map(|c| c.iter().rev().fold(0u64, |v, &b| v << 8 | u64::from(b)))
-                    .collect()
+    pipeline::create_compute(this, desc.cast(), iid, out)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn xbox_compute_fspx(desc: *const u8) -> Option<(This, Vec<u8>)> {
+    let fields = read_process_words(desc as usize, 9)?;
+    let root = *fields.first()? as This;
+    let read_blob = |index: usize| {
+        let pointer = usize::try_from(*fields.get(index)?).ok()?;
+        let size = usize::try_from(*fields.get(index + 1)?).ok()?;
+        (size <= 16 << 20)
+            .then(|| read_process_bytes(pointer, size))
+            .flatten()
+            .filter(|bytes| bytes.len() == size)
+    };
+    let packet = read_blob(1)?;
+    let hash = read_blob(3)?;
+    let code = read_blob(5)?;
+    let metadata = read_blob(7)?;
+    Some((
+        root,
+        assemble_fspx_compute(&packet, &hash, &code, &metadata)?,
+    ))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn assemble_fspx_compute(
+    packet: &[u8],
+    hash: &[u8],
+    code: &[u8],
+    metadata: &[u8],
+) -> Option<Vec<u8>> {
+    fn u32_at(bytes: &[u8], offset: usize) -> Option<u32> {
+        Some(u32::from_le_bytes(
+            bytes.get(offset..offset + 4)?.try_into().ok()?,
+        ))
+    }
+
+    if packet.len() != 0x1c
+        || hash.len() != 0x14
+        || u32_at(metadata, 0)? != 0x403
+        || u32_at(metadata, 4)? as usize != metadata.len().checked_sub(0x14)?
+        || u32_at(metadata, 8)?.checked_mul(4)? as usize != code.len()
+    {
+        return None;
+    }
+    let sections = [(0u32, packet), (1, hash), (6, code), (7, metadata)];
+    let header_size = 0x10usize.checked_add(sections.len().checked_mul(0x10)?)?;
+    let total_size = sections.iter().try_fold(header_size, |size, (_, bytes)| {
+        size.checked_add(bytes.len())
+    })?;
+    let total_u32 = u32::try_from(total_size).ok()?;
+    let mut blob = vec![0u8; header_size];
+    blob[..4].copy_from_slice(b"FSPX");
+    blob[4..8].copy_from_slice(&1u32.to_le_bytes());
+    blob[8..12].copy_from_slice(&(sections.len() as u32).to_le_bytes());
+    blob[12..16].copy_from_slice(&total_u32.to_le_bytes());
+    let mut offset = header_size;
+    for (index, (kind, bytes)) in sections.into_iter().enumerate() {
+        let entry = 0x10 + index * 0x10;
+        blob[entry..entry + 4].copy_from_slice(&kind.to_le_bytes());
+        blob[entry + 4..entry + 8].copy_from_slice(&u32::try_from(offset).ok()?.to_le_bytes());
+        blob[entry + 8..entry + 12]
+            .copy_from_slice(&u32::try_from(bytes.len()).ok()?.to_le_bytes());
+        blob.extend_from_slice(bytes);
+        offset = offset.checked_add(bytes.len())?;
+    }
+    Some(blob)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[repr(C)]
+struct PipelineAbiSnapshot {
+    rcx: usize,
+    rdx: usize,
+    r8: usize,
+    r9: usize,
+    caller: usize,
+    stack_args: [u64; 4],
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn read_process_words(at: usize, count: usize) -> Option<Vec<u64>> {
+    if at == 0 || count == 0 {
+        return None;
+    }
+    let mut bytes = vec![0u8; count.checked_mul(8)?];
+    let local = libc::iovec {
+        iov_base: bytes.as_mut_ptr().cast(),
+        iov_len: bytes.len(),
+    };
+    let remote = libc::iovec {
+        iov_base: at as *mut c_void,
+        iov_len: bytes.len(),
+    };
+    // SAFETY: process_vm_readv reports inaccessible source pages as an error
+    // rather than dereferencing them in this process.
+    let read = unsafe {
+        libc::process_vm_readv(
+            libc::getpid(),
+            &local,
+            1,
+            &remote,
+            1,
+            0,
+        )
+    };
+    if read <= 0 {
+        return None;
+    }
+    bytes.truncate(read as usize & !7);
+    Some(
+        bytes
+            .chunks_exact(8)
+            .map(|word| u64::from_ne_bytes(word.try_into().expect("8-byte word")))
+            .collect(),
+    )
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn read_process_bytes(at: usize, count: usize) -> Option<Vec<u8>> {
+    if at == 0 || count == 0 {
+        return None;
+    }
+    let mut bytes = vec![0u8; count];
+    let local = libc::iovec {
+        iov_base: bytes.as_mut_ptr().cast(),
+        iov_len: bytes.len(),
+    };
+    let remote = libc::iovec {
+        iov_base: at as *mut c_void,
+        iov_len: bytes.len(),
+    };
+    // SAFETY: process_vm_readv reports inaccessible source pages as an error
+    // rather than dereferencing them in this process.
+    let read = unsafe {
+        libc::process_vm_readv(
+            libc::getpid(),
+            &local,
+            1,
+            &remote,
+            1,
+            0,
+        )
+    };
+    (read > 0).then(|| {
+        bytes.truncate(read as usize);
+        bytes
+    })
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+extern "win64" fn capture_pipeline_abi(
+    slot: usize,
+    snapshot: *const PipelineAbiSnapshot,
+) -> HRESULT {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SEEN: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+    let index = usize::from(slot == 0x218);
+    // SAFETY: the assembly entry wrapper passes its aligned local snapshot.
+    let args = unsafe { snapshot.read_unaligned() };
+    if !SEEN[index].swap(true, Ordering::Relaxed) {
+        let hex_words = |at, count| {
+            read_process_words(at, count).map(|words| {
+                words
+                    .into_iter()
+                    .map(|word| format!("{word:#018x}"))
+                    .collect::<Vec<_>>()
             })
         };
-        #[cfg(not(windows))]
-        let words = |_: usize| None::<Vec<u64>>;
-        let description = words(desc as usize);
-        let first = description.as_ref().and_then(|w| words(w[0] as usize));
-        tracing::warn!(
-            slot = format_args!("{:#x}", SLOT),
-            calls,
-            description = format_args!("{description:x?}"),
-            first_points_at = format_args!("{first:x?}"),
-            "a pipeline creation method that is not implemented: the title goes without this pipeline"
+        let payloads = read_process_words(args.rdx, 80).map(|words| {
+            let indexes: &[usize] = if slot == 0x1c8 {
+                &[1, 3, 5, 7, 9]
+            } else {
+                &[1, 3, 5, 7]
+            };
+            indexes
+                .iter()
+                .filter_map(|&index| {
+                    let pointer = usize::try_from(*words.get(index)?).ok()?;
+                    let length = usize::try_from(*words.get(index + 1)?).ok()?;
+                    let preview = read_process_bytes(pointer, length.min(128))
+                        .map(|bytes| bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>());
+                    Some((format!("{pointer:#x}"), length, preview))
+                })
+                .collect::<Vec<_>>()
+        });
+        let rdx_words = hex_words(args.rdx, 80);
+        let r8_words = hex_words(args.r8, 12);
+        let stack_args = [
+            ("rsp+0x28", args.stack_args[0]),
+            ("rsp+0x30", args.stack_args[1]),
+            ("rsp+0x38", args.stack_args[2]),
+            ("rsp+0x40", args.stack_args[3]),
+        ]
+        .map(|(offset, value)| format!("{offset}={value:#018x}"));
+        tracing::info!(
+            slot = format_args!("{slot:#x}"),
+            caller = format_args!("{:#x}", args.caller),
+            rdx = format_args!("{:#x}", args.rdx),
+            r8 = format_args!("{:#x}", args.r8),
+            r9 = format_args!("{:#x}", args.r9),
+            stack_args = ?stack_args,
+            rdx_qwords = ?rdx_words,
+            r8_qwords = ?r8_words,
+            shader_payload_previews = ?payloads,
+            "first-call Win64 pipeline-slot ABI snapshot"
         );
     }
-    E_NOTIMPL
+    match slot {
+        0x1c8 => create_graphics_pipeline_slot(
+            args.rcx as This,
+            args.rdx as *const u8,
+            args.r8 as *const Iid,
+            args.r9 as *mut This,
+        ),
+        0x218 => create_compute_pipeline_slot(
+            args.rcx as This,
+            args.rdx as *const u8,
+            args.r8 as *const Iid,
+            args.r9 as *mut This,
+        ),
+        _ => E_INVALIDARG,
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+std::arch::global_asm!(
+    r#"
+    .text
+    .globl victory_unknown_pipeline_1c8
+    .type victory_unknown_pipeline_1c8,@function
+victory_unknown_pipeline_1c8:
+    sub rsp, 0x78
+    mov [rsp + 0x20], rcx
+    mov [rsp + 0x28], rdx
+    mov [rsp + 0x30], r8
+    mov [rsp + 0x38], r9
+    lea rax, [rsp + 0x78]
+    mov r10, [rax]
+    mov [rsp + 0x40], r10
+    mov r10, [rax + 0x28]
+    mov [rsp + 0x48], r10
+    mov r10, [rax + 0x30]
+    mov [rsp + 0x50], r10
+    mov r10, [rax + 0x38]
+    mov [rsp + 0x58], r10
+    mov r10, [rax + 0x40]
+    mov [rsp + 0x60], r10
+    mov ecx, 0x1c8
+    lea rdx, [rsp + 0x20]
+    call {capture}
+    add rsp, 0x78
+    ret
+    .size victory_unknown_pipeline_1c8, .-victory_unknown_pipeline_1c8
+
+    .globl victory_unknown_pipeline_218
+    .type victory_unknown_pipeline_218,@function
+victory_unknown_pipeline_218:
+    sub rsp, 0x78
+    mov [rsp + 0x20], rcx
+    mov [rsp + 0x28], rdx
+    mov [rsp + 0x30], r8
+    mov [rsp + 0x38], r9
+    lea rax, [rsp + 0x78]
+    mov r10, [rax]
+    mov [rsp + 0x40], r10
+    mov r10, [rax + 0x28]
+    mov [rsp + 0x48], r10
+    mov r10, [rax + 0x30]
+    mov [rsp + 0x50], r10
+    mov r10, [rax + 0x38]
+    mov [rsp + 0x58], r10
+    mov r10, [rax + 0x40]
+    mov [rsp + 0x60], r10
+    mov ecx, 0x218
+    lea rdx, [rsp + 0x20]
+    call {capture}
+    add rsp, 0x78
+    ret
+    .size victory_unknown_pipeline_218, .-victory_unknown_pipeline_218
+    "#,
+    capture = sym capture_pipeline_abi,
+);
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+unsafe extern "win64" {
+    fn victory_unknown_pipeline_1c8();
+    fn victory_unknown_pipeline_218();
 }
 
 /// The host device's state: the console's device is removed when the host's is
@@ -467,10 +748,18 @@ static FUNCTIONS: Table<160> = {
     f[39] = query::create as *const (); // 0x138
     f[41] = signature::create as *const (); // 0x148
     f[48] = queue::create_x as *const (); // 0x180
-    f[57] = unknown_pipeline::<0x1c8> as *const (); // 0x1c8
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        f[57] = victory_unknown_pipeline_1c8 as *const (); // 0x1c8
+        f[67] = victory_unknown_pipeline_218 as *const (); // 0x218
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    {
+        f[57] = create_graphics_pipeline_slot as *const (); // 0x1c8
+        f[67] = create_compute_pipeline_slot as *const (); // 0x218
+    }
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
-    f[67] = unknown_pipeline::<0x218> as *const (); // 0x218
     f[69] = object::ignore as *const (); // 0x228 debug error filter
     f[70] = descriptor::create_placed_srv as *const (); // 0x230
     f[71] = descriptor::create_placed_uav as *const (); // 0x238
@@ -496,11 +785,132 @@ mod tests {
     use super::*;
     use crate::object::slot;
 
+    #[cfg(not(windows))]
+    #[repr(C)]
+    struct TestBytecode {
+        code: *const u8,
+        size: usize,
+    }
+
+    #[cfg(not(windows))]
+    #[repr(C)]
+    struct TestInputLayout {
+        elements: *const c_void,
+        count: u32,
+    }
+
     fn create_as(iid: &Iid) -> (HRESULT, This) {
         let version = CHECKED_VERSION;
         let mut device = std::ptr::null();
         let hr = create(std::ptr::null(), &version, iid, &mut device);
         (hr, device)
+    }
+
+    #[cfg(not(windows))]
+    fn pipeline_iid() -> Iid {
+        guid(
+            0x765a30f3,
+            0xf624,
+            0x4c6f,
+            [0xa8, 0x28, 0xac, 0xe9, 0x48, 0x62, 0x24, 0x45],
+        )
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn wraps_gdk_compute_packet_code_and_metadata_as_fspx() {
+        let mut packet = vec![0u8; 0x1c];
+        packet[0x0c..0x12].copy_from_slice(&[1, 0, 1, 0, 1, 0]);
+        let hash = [0u8; 0x14];
+        let code = 0xbf81_0000u32.to_le_bytes();
+        let mut metadata = vec![0u8; 0x18];
+        metadata[0..4].copy_from_slice(&0x403u32.to_le_bytes());
+        metadata[4..8].copy_from_slice(&4u32.to_le_bytes());
+        metadata[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let fspx = assemble_fspx_compute(&packet, &hash, &code, &metadata).unwrap();
+        let programs = victory_shader::native_programs(&fspx).unwrap();
+        assert_eq!(programs.len(), 1);
+        assert_eq!(programs[0].stage, victory_shader::HwStage::Cs);
+        assert_eq!(programs[0].code, code);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn xbox_pipeline_slots_create_graphics_and_compute_states() {
+        type Create = extern "win64" fn(This, *const u8, *const Iid, *mut This) -> HRESULT;
+        let device = device();
+        let iid = pipeline_iid();
+        let vertex = [1u8, 2, 3, 4];
+        let pixel = [5u8, 6, 7];
+        let mut graphics_desc = vec![0u64; 80];
+        let graphics = graphics_desc.as_mut_ptr().cast::<u8>();
+        // SAFETY: this is an 80-QWORD backing allocation for the standard
+        // graphics PSO layout; both shader bytecodes remain alive here.
+        unsafe {
+            graphics
+                .add(8)
+                .cast::<TestBytecode>()
+                .write_unaligned(TestBytecode {
+                    code: vertex.as_ptr(),
+                    size: vertex.len(),
+                });
+            graphics
+                .add(24)
+                .cast::<TestBytecode>()
+                .write_unaligned(TestBytecode {
+                    code: pixel.as_ptr(),
+                    size: pixel.len(),
+                });
+            graphics
+                .add(536)
+                .cast::<TestInputLayout>()
+                .write_unaligned(TestInputLayout {
+                    elements: std::ptr::null(),
+                    count: 0,
+                });
+        }
+        let create_graphics = slot::<Create>(device, 0x1c8);
+        let mut graphics_pipeline = std::ptr::null();
+        assert_eq!(
+            create_graphics(device, graphics, &iid, &mut graphics_pipeline),
+            S_OK
+        );
+        assert!(!graphics_pipeline.is_null());
+        assert_eq!(
+            pipeline::vulkan_shader_hashes(graphics_pipeline),
+            Some((
+                blake3::hash(&vertex).to_hex()[..16].to_owned(),
+                blake3::hash(&pixel).to_hex()[..16].to_owned(),
+            ))
+        );
+        object::release_interface(graphics_pipeline);
+
+        let compute = [8u8, 9, 10, 11, 12];
+        let mut compute_desc = [0u64; 3];
+        let compute_head = compute_desc.as_mut_ptr().cast::<u8>();
+        // SAFETY: the three-QWORD header is the root signature and bytecode
+        // pair consumed by CreateComputePipelineState.
+        unsafe {
+            compute_head
+                .add(8)
+                .cast::<TestBytecode>()
+                .write_unaligned(TestBytecode {
+                    code: compute.as_ptr(),
+                    size: compute.len(),
+                });
+        }
+        let create_compute = slot::<Create>(device, 0x218);
+        let mut compute_pipeline = std::ptr::null();
+        assert_eq!(
+            create_compute(device, compute_head, &iid, &mut compute_pipeline),
+            S_OK
+        );
+        assert!(!compute_pipeline.is_null());
+        assert_eq!(
+            pipeline::vulkan_compute_shader_hash(compute_pipeline),
+            Some(blake3::hash(&compute).to_hex()[..16].to_owned())
+        );
+        object::release_interface(compute_pipeline);
     }
 
     #[test]

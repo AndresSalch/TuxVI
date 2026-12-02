@@ -69,6 +69,7 @@ pub static MARKS: Marks = Marks {
 
 /// Slots a byte of the map of chunks stands for (4 KiB of records).
 const CHUNK: usize = 128;
+const FALLBACK_PAGE: usize = 64 << 10;
 
 /// Where the stores' cells are, for `descriptor_sites::apply`.
 pub fn marks_address() -> usize {
@@ -312,10 +313,10 @@ pub(crate) fn ask_due(frame: u64) -> bool {
 pub(crate) fn asked(ranges: &[(usize, usize)]) {
     let mut f = FALLBACK.lock().unwrap_or_else(|e| e.into_inner());
     for &(from, to) in ranges {
-        let mut page = from & !(crate::watch::PAGE - 1);
+        let mut page = from & !(FALLBACK_PAGE - 1);
         while page < to {
             f.pages.insert(page);
-            page += crate::watch::PAGE;
+            page += FALLBACK_PAGE;
         }
     }
 }
@@ -339,7 +340,7 @@ pub(crate) fn to_check(frame: u64) -> Vec<usize> {
             break;
         };
         f.pages.remove(&page);
-        f.next = page + crate::watch::PAGE;
+        f.next = page + FALLBACK_PAGE;
         out.push(page);
     }
     CHECKED[0].fetch_add(out.len() as u64, Relaxed);

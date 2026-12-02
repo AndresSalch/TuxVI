@@ -11,6 +11,44 @@ use std::ffi::{CStr, c_char, c_void};
 
 use crate::{HleModule, HostPolicy, hle_export, registry, runtime};
 
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn backtrace(buffer: *mut *mut c_void, size: libc::c_int) -> libc::c_int;
+}
+
+#[inline(never)]
+pub(crate) fn log_exit_diagnostic(function: &str, code: u32) {
+    #[cfg(target_os = "linux")]
+    let (tid, caller) = {
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+        let mut frames = [std::ptr::null_mut(); 8];
+        let count = unsafe { backtrace(frames.as_mut_ptr(), frames.len() as libc::c_int) };
+        let caller = if count > 2 {
+            frames[2] as usize
+        } else {
+            0
+        };
+        (tid, format!("{caller:#x}"))
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (tid, caller) = (
+        0,
+        format!("{:?}", std::backtrace::Backtrace::force_capture()).replace('\n', " "),
+    );
+
+    let line = format!("HLE exit function={function} code={code:#x} tid={tid} caller={caller}\n");
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let _ = libc::write(
+            libc::STDERR_FILENO,
+            line.as_ptr().cast(),
+            line.len(),
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    eprint!("{line}");
+}
+
 /// `GetModuleHandleW(NULL)` must return the title's image, not our exe;
 /// title images and our console modules are found by name.
 pub extern "win64" fn GetModuleHandleW(name: *const u16) -> *mut c_void {
@@ -248,12 +286,14 @@ pub extern "win64" fn OutputDebugStringW(text: *const u16) {
 /// The CRT's `exit`, through which the title's entry point returns: logs
 /// the code and the caller, then exits on the host.
 pub extern "win64" fn exit(code: i32) -> ! {
+    log_exit_diagnostic("kernel::exit", code as u32);
     tracing::warn!(code, from = %host::callers(), "title exits");
     host::exit(code)
 }
 
 /// The CRT's `abort` (also reached from `terminate`): logged like [`exit`].
 pub extern "win64" fn abort() -> ! {
+    log_exit_diagnostic("kernel::abort", 0);
     tracing::error!(from = %host::callers(), "title aborts");
     host::abort()
 }
@@ -261,12 +301,14 @@ pub extern "win64" fn abort() -> ! {
 /// The CRT's `terminate` and the STL's invalid-argument exit: logged, then
 /// the host's `abort`.
 pub extern "win64" fn terminate() -> ! {
+    log_exit_diagnostic("kernel::terminate", 0);
     tracing::error!(from = %host::callers(), "title calls terminate");
     host::abort()
 }
 
 /// See [`terminate`].
 pub extern "win64" fn _invalid_parameter_noinfo_noreturn() -> ! {
+    log_exit_diagnostic("kernel::_invalid_parameter_noinfo_noreturn", 0);
     tracing::error!(from = %host::callers(), "title passed an invalid parameter");
     host::abort()
 }
@@ -295,6 +337,7 @@ extern "win64" fn report_unhandled(info: *const c_void) -> i32 {
 
 /// See [`exit`]; only the current process is logged.
 pub extern "win64" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
+    log_exit_diagnostic("kernel::TerminateProcess", code);
     if process as isize == -1 {
         tracing::warn!(code, from = %host::callers(), "title terminates the process");
     }

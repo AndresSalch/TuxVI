@@ -23,6 +23,8 @@ use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
 use super::xasync::E_INVALIDARG;
+#[cfg(target_os = "linux")]
+use super::xasync::E_NOTIMPL;
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
 
@@ -944,27 +946,81 @@ pub extern "win64" fn AcpHalCreate(out: *mut *mut Acp) -> HRESULT {
     S_OK
 }
 
+/// XAudio2 is not implemented on Linux yet. Match the Windows ABI and leave
+/// the caller's interface pointer in a defined state on failure.
+#[cfg(target_os = "linux")]
+pub extern "win64" fn XAudio2Create(
+    out: *mut *mut c_void,
+    _flags: u32,
+    _processor: u32,
+) -> HRESULT {
+    if !out.is_null() {
+        // SAFETY: the caller provided a non-null output pointer.
+        unsafe { out.write(std::ptr::null_mut()) };
+    }
+    E_NOTIMPL
+}
+
+#[cfg(target_os = "linux")]
+const DLLS: &[&str] = &["acphal.dll", "xaudio2_9.dll"];
+#[cfg(not(target_os = "linux"))]
+const DLLS: &[&str] = &["acphal.dll"];
+
 pub(crate) fn module() -> HleModule {
+    let mut exports = vec![
+        hle_export!(AcpHalAllocateShapeContexts),
+        hle_export!(AcpHalReleaseShapeContexts),
+        hle_export!(AcpHalCreate),
+        hle_export!(ApuAlloc),
+        hle_export!(ApuCreateHeap),
+        hle_export!(ApuFree),
+        hle_export!(ApuIsVirtualAddressValid),
+        hle_export!(ApuMapApuAddress),
+        hle_export!(ApuMapVirtualAddress),
+    ];
+    #[cfg(target_os = "linux")]
+    {
+        let address = XAudio2Create as *const () as usize;
+        exports.extend([
+            hle_export!(XAudio2Create),
+            crate::HleExport {
+                name: "#1",
+                address,
+            },
+        ]);
+    }
     HleModule {
         name: "audio",
-        dlls: &["acphal.dll"],
-        exports: vec![
-            hle_export!(AcpHalAllocateShapeContexts),
-            hle_export!(AcpHalReleaseShapeContexts),
-            hle_export!(AcpHalCreate),
-            hle_export!(ApuAlloc),
-            hle_export!(ApuCreateHeap),
-            hle_export!(ApuFree),
-            hle_export!(ApuIsVirtualAddressValid),
-            hle_export!(ApuMapApuAddress),
-            hle_export!(ApuMapVirtualAddress),
-        ],
+        dlls: DLLS,
+        exports,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn xaudio2_create_is_registered_by_name_and_ordinal_and_clears_output() {
+        let resolver = crate::HleResolver::new(crate::HostPolicy::none());
+        let named = victory_pe::ImportSymbol::Name {
+            hint: 0,
+            name: "XAudio2Create".into(),
+        };
+        assert_eq!(
+            resolver.classify("XAudio2_9.dll", &named),
+            Some(victory_loader::Provenance::Hle)
+        );
+        assert_eq!(
+            resolver.classify("XAudio2_9.dll", &victory_pe::ImportSymbol::Ordinal(1)),
+            Some(victory_loader::Provenance::Hle)
+        );
+
+        let mut output = 1usize as *mut c_void;
+        assert_eq!(XAudio2Create(&mut output, 0, 0), E_NOTIMPL);
+        assert!(output.is_null());
+    }
 
     #[test]
     fn heap_maps_every_byte_of_a_block() {

@@ -217,7 +217,7 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                 (Reg::V(3), Input::InstanceId),
             ];
             for i in inputs {
-                for channel in (0..4).filter(|c| i.mask >> c & 1 != 0) {
+                for channel in 0..4 {
                     let input = Input::Attribute {
                         row: i.row,
                         channel,
@@ -914,6 +914,50 @@ mod tests {
                 (2, Input::Position(0)),
                 (3, Input::Position(1)),
             ]
+        );
+    }
+
+    #[test]
+    fn vertex_fetch_supplies_defaulted_components_for_declared_rows() {
+        let p = Program {
+            wave64: false,
+            vgprs: 16,
+            blocks: vec![crate::ir::Block {
+                offset: 0,
+                preds: Vec::new(),
+                phis: Vec::new(),
+                insts: Vec::new(),
+                exit: Exit::End,
+            }],
+            inputs: vec![(Reg::V(7), Value(0))],
+        };
+        let native = NativeProgram {
+            stage: HwStage::Vs,
+            wave64: false,
+            vgprs: 16,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Vs {
+                inputs: vec![crate::native::VsInput {
+                    usage: Usage::Generic,
+                    row: 0,
+                    mask: 7,
+                    vgpr: 4,
+                }],
+                outputs: Vec::new(),
+            },
+            code: Vec::new(),
+        };
+
+        assert_eq!(
+            raise(&p, &native).unwrap().inputs,
+            vec![(
+                Value(0),
+                Input::Attribute {
+                    row: 0,
+                    channel: 3
+                }
+            )]
         );
     }
 }

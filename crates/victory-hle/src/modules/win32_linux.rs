@@ -142,6 +142,252 @@ fn wide_to_string(ptr: *const u16) -> String {
     String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(ptr, len) })
 }
 
+fn file_time_from_system(time: std::time::SystemTime) -> u64 {
+    const EPOCH_DIFF: u64 = 116_444_736_000_000_000;
+    time.duration_since(std::time::UNIX_EPOCH)
+        .map(|d| {
+            EPOCH_DIFF.saturating_add(
+                d.as_secs().saturating_mul(10_000_000) + u64::from(d.subsec_nanos() / 100),
+            )
+        })
+        .unwrap_or_else(|e| {
+            EPOCH_DIFF.saturating_sub(e.duration().as_secs().saturating_mul(10_000_000))
+        })
+}
+
+fn write_filetime(out: *mut u8, value: u64) {
+    unsafe {
+        out.cast::<u64>().write_unaligned(value);
+    }
+}
+
+pub extern "win64" fn GetDiskFreeSpaceExW(
+    path: *const u16,
+    available: *mut u64,
+    total: *mut u64,
+    free: *mut u64,
+) -> i32 {
+    let path = resolve_xbox_path(&wide_to_string(path));
+    let Ok(path) = std::ffi::CString::new(path.to_string_lossy().as_bytes()) else {
+        return 0;
+    };
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    if unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) } != 0 {
+        return 0;
+    }
+    let stats = unsafe { stats.assume_init() };
+    let block = stats.f_frsize as u64;
+    let avail_bytes = (stats.f_bavail as u64).saturating_mul(block);
+    let free_bytes = (stats.f_bfree as u64).saturating_mul(block);
+    let total_bytes = (stats.f_blocks as u64).saturating_mul(block);
+    unsafe {
+        if !available.is_null() {
+            *available = avail_bytes;
+        }
+        if !total.is_null() {
+            *total = total_bytes;
+        }
+        if !free.is_null() {
+            *free = free_bytes;
+        }
+    }
+    1
+}
+
+pub extern "win64" fn GetFileInformationByHandle(handle: isize, output: *mut u8) -> i32 {
+    if output.is_null() {
+        return 0;
+    }
+    let map = handles().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(file) = map.get(&handle) else {
+        return 0;
+    };
+    let Ok(meta) = file.metadata() else {
+        return 0;
+    };
+    let created = meta
+        .created()
+        .or_else(|_| meta.modified())
+        .unwrap_or(std::time::UNIX_EPOCH);
+    let accessed = meta.accessed().unwrap_or(std::time::UNIX_EPOCH);
+    let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+    let attrs = if meta.is_dir() { 0x10u32 } else { 0x80u32 };
+    let size = meta.len();
+    unsafe {
+        std::ptr::write_bytes(output, 0, 52);
+        output.cast::<u32>().write_unaligned(attrs);
+        write_filetime(output.add(4), file_time_from_system(created));
+        write_filetime(output.add(12), file_time_from_system(accessed));
+        write_filetime(output.add(20), file_time_from_system(modified));
+        output.add(28).cast::<u32>().write_unaligned(0);
+        output
+            .add(32)
+            .cast::<u32>()
+            .write_unaligned((size >> 32) as u32);
+        output.add(36).cast::<u32>().write_unaligned(size as u32);
+        output.add(40).cast::<u32>().write_unaligned(1);
+    }
+    1
+}
+
+pub extern "win64" fn SetEndOfFile(handle: isize) -> i32 {
+    let mut map = handles().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(file) = map.get_mut(&handle) else {
+        return 0;
+    };
+    let Ok(position) = file.stream_position() else {
+        return 0;
+    };
+    i32::from(file.set_len(position).is_ok())
+}
+
+pub extern "win64" fn SetFileAttributesW(name: *const u16, attrs: u32) -> i32 {
+    let path = resolve_xbox_path(&wide_to_string(name));
+    let Ok(metadata) = std::fs::metadata(&path) else {
+        return 0;
+    };
+    let mut permissions = metadata.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = permissions.mode();
+        permissions.set_mode(if attrs & 1 != 0 {
+            mode & !0o222
+        } else {
+            mode | 0o200
+        });
+    }
+    std::fs::set_permissions(path, permissions).map_or(0, |_| 1)
+}
+
+pub extern "win64" fn SetFileTime(
+    handle: isize,
+    _creation: *const FileTime,
+    access: *const FileTime,
+    write: *const FileTime,
+) -> i32 {
+    use std::os::fd::AsRawFd;
+    let map = handles().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(file) = map.get(&handle) else {
+        return 0;
+    };
+    let metadata = match file.metadata() {
+        Ok(m) => m,
+        Err(_) => return 0,
+    };
+    fn to_timespec(value: *const FileTime, fallback: std::time::SystemTime) -> libc::timespec {
+        const EPOCH_DIFF: i128 = 116_444_736_000_000_000;
+        let ticks = if value.is_null() {
+            file_time_from_system(fallback) as i128
+        } else {
+            (unsafe { ((*value).hi as u64) << 32 | (*value).lo as u64 }) as i128
+        };
+        let unix_100ns = ticks - EPOCH_DIFF;
+        let secs = unix_100ns.div_euclid(10_000_000);
+        let nanos = unix_100ns.rem_euclid(10_000_000) * 100;
+        libc::timespec {
+            tv_sec: secs as libc::time_t,
+            tv_nsec: nanos as libc::c_long,
+        }
+    }
+    let access_time = to_timespec(access, metadata.accessed().unwrap_or(std::time::UNIX_EPOCH));
+    let modify_time = to_timespec(write, metadata.modified().unwrap_or(std::time::UNIX_EPOCH));
+    let times = [access_time, modify_time];
+    i32::from(unsafe { libc::futimens(file.as_raw_fd(), times.as_ptr()) } == 0)
+}
+
+pub extern "win64" fn GetTempPathW(buffer_len: u32, buffer: *mut u16) -> u32 {
+    let path: Vec<u16> = "/tmp/".encode_utf16().chain([0]).collect();
+    let required = path.len() as u32;
+    if buffer.is_null() || buffer_len < required {
+        return required;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(path.as_ptr(), buffer, path.len());
+    }
+    required - 1
+}
+
+pub extern "win64" fn CreateHardLinkW(
+    new_name: *const u16,
+    existing_name: *const u16,
+    _security: *mut c_void,
+) -> i32 {
+    let new = resolve_xbox_path(&wide_to_string(new_name));
+    let existing = resolve_xbox_path(&wide_to_string(existing_name));
+    i32::from(std::fs::hard_link(existing, new).is_ok())
+}
+
+pub extern "win64" fn CreateSymbolicLinkW(
+    link_name: *const u16,
+    target_name: *const u16,
+    _flags: u32,
+) -> i32 {
+    let link = resolve_xbox_path(&wide_to_string(link_name));
+    let target = resolve_xbox_path(&wide_to_string(target_name));
+    i32::from(std::os::unix::fs::symlink(target, link).is_ok())
+}
+
+pub extern "win64" fn CopyFile2(
+    existing_name: *const u16,
+    new_name: *const u16,
+    params: *const c_void,
+) -> i32 {
+    let source = resolve_xbox_path(&wide_to_string(existing_name));
+    let destination = resolve_xbox_path(&wide_to_string(new_name));
+    let flags = if params.is_null() {
+        0
+    } else {
+        unsafe { params.cast::<u32>().add(1).read_unaligned() }
+    };
+    if flags & 1 != 0 && destination.exists() {
+        return 0x8007_0050u32 as i32;
+    }
+    match std::fs::copy(source, destination) {
+        Ok(_) => 0,
+        Err(error) => (0x8007_0000u32 | (error.raw_os_error().unwrap_or(1) as u32 & 0xFFFF)) as i32,
+    }
+}
+
+pub extern "win64" fn CoCreateGuid(pguid: *mut [u8; 16]) -> i32 {
+    if pguid.is_null() {
+        return 0x8000_4003u32 as i32;
+    }
+
+    let mut guid = [0u8; 16];
+    if File::open("/dev/urandom")
+        .and_then(|mut random| random.read_exact(&mut guid))
+        .is_err()
+    {
+        return 0x8000_4005u32 as i32;
+    }
+    guid[6] = (guid[6] & 0x0f) | 0x40;
+    guid[8] = (guid[8] & 0x3f) | 0x80;
+    unsafe { pguid.write(guid) };
+    0
+}
+
+pub extern "win64" fn StringFromGUID2(
+    rguid: *const [u8; 16],
+    lpsz: *mut u16,
+    cch_max: i32,
+) -> i32 {
+    if rguid.is_null() || lpsz.is_null() || cch_max < 39 {
+        return 0;
+    }
+    let bytes = unsafe { &*rguid };
+    let data1 = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    let data2 = u16::from_le_bytes(bytes[4..6].try_into().unwrap());
+    let data3 = u16::from_le_bytes(bytes[6..8].try_into().unwrap());
+    let text = format!(
+        "{{{data1:08X}-{data2:04X}-{data3:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    );
+    let utf16: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    unsafe { std::ptr::copy_nonoverlapping(utf16.as_ptr(), lpsz, utf16.len()) };
+    39
+}
+
 static HANDLES: OnceLock<Mutex<HashMap<isize, File>>> = OnceLock::new();
 static NEXT_HANDLE: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0x10000);
 
@@ -339,6 +585,10 @@ pub extern "win64" fn GetFileSizeEx(h: isize, size_out: *mut i64) -> i32 {
 
 pub extern "win64" fn CloseHandle(h: isize) -> i32 {
     handles().lock().unwrap().remove(&h);
+    thread_exit_codes()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&h);
     let _monitor = wait_monitor().0.lock().unwrap_or_else(|e| e.into_inner());
     event_map()
         .lock()
@@ -425,7 +675,110 @@ pub extern "win64" fn GetMonitorInfoA(hmon: isize, mi: *mut MonitorInfo) -> i32 
 #[inline(never)]
 #[inline(never)]
 pub extern "win64" fn RaiseException(_code: u32, _flags: u32, _n_args: u32, _args: *const usize) {}
+
+static VECTORED_HANDLERS: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
+static NEXT_VECTORED_HANDLER: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(1);
+fn vectored_handlers() -> &'static Mutex<HashSet<usize>> {
+    VECTORED_HANDLERS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+pub extern "win64" fn AddVectoredExceptionHandler(
+    _first: u32,
+    _handler: Option<unsafe extern "win64" fn(*mut c_void) -> i32>,
+) -> *mut c_void {
+    let token = NEXT_VECTORED_HANDLER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    vectored_handlers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(token);
+    token as *mut c_void
+}
+pub extern "win64" fn RemoveVectoredExceptionHandler(handle: *mut c_void) -> u32 {
+    u32::from(
+        vectored_handlers()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(handle as usize)),
+    )
+}
+pub extern "win64" fn FreeLibraryWhenCallbackReturns(_instance: *mut c_void, _module: isize) {}
+
+pub extern "win64" fn RtlCaptureStackBackTrace(
+    frames_to_skip: u32,
+    frames_to_capture: u32,
+    backtrace: *mut *mut c_void,
+    hash: *mut u32,
+) -> u16 {
+    if backtrace.is_null() || frames_to_capture == 0 {
+        return 0;
+    }
+    unsafe extern "C" {
+        #[link_name = "backtrace"]
+        fn capture_stack(buffer: *mut *mut c_void, size: c_int) -> c_int;
+    }
+    let capacity = frames_to_capture.saturating_add(frames_to_skip).min(256) as usize;
+    let mut frames = vec![std::ptr::null_mut(); capacity];
+    let count = unsafe { capture_stack(frames.as_mut_ptr(), capacity as c_int) }.max(0) as usize;
+    let start = (frames_to_skip as usize + 1).min(count);
+    let captured = (count - start).min(frames_to_capture as usize);
+    if captured != 0 {
+        unsafe {
+            std::ptr::copy_nonoverlapping(frames.as_ptr().add(start), backtrace, captured);
+        }
+    }
+    if !hash.is_null() {
+        let value = frames[start..start + captured]
+            .iter()
+            .fold(0u32, |acc, frame| {
+                acc.rotate_left(5) ^ (*frame as usize as u32)
+            });
+        unsafe {
+            *hash = value;
+        }
+    }
+    captured as u16
+}
+static TRACE_SLEEP_ENABLED: OnceLock<bool> = OnceLock::new();
+thread_local! {
+    static SLEEP_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn trace_sleep_poll(ms: u32) {
+    if !*TRACE_SLEEP_ENABLED.get_or_init(|| {
+        std::env::var("VICTORY_TRACE_SLEEP").is_ok_and(|value| value == "1")
+    }) {
+        return;
+    }
+    let call = SLEEP_CALLS.with(|calls| {
+        let next = calls.get().saturating_add(1);
+        calls.set(next);
+        next
+    });
+    if call == 200 {
+        #[cfg(target_arch = "x86_64")]
+        let title_frames: Vec<String> = {
+            let rsp: usize;
+            unsafe {
+                std::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack, preserves_flags))
+            };
+            (0..64)
+                .filter_map(|word| {
+                    let address = unsafe {
+                        (rsp as *const usize).add(word).read_unaligned()
+                    };
+                    (0x140000000..0x14b000000).contains(&address)
+                        .then(|| format!("{address:#x}"))
+                })
+                .collect()
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let title_frames: Vec<String> = Vec::new();
+        tracing::info!(ms, ?title_frames, "Sleep poll loop detected");
+    }
+}
+
 pub extern "win64" fn Sleep(ms: u32) {
+    trace_sleep_poll(ms);
     std::thread::sleep(std::time::Duration::from_millis(ms as u64));
 }
 static CV_MAP: std::sync::OnceLock<
@@ -563,6 +916,13 @@ fn win_thread_id() -> u64 {
 static THREAD_DONE: OnceLock<Mutex<HashMap<isize, std::sync::Arc<WinEvent>>>> = OnceLock::new();
 fn thread_done_map() -> &'static Mutex<HashMap<isize, std::sync::Arc<WinEvent>>> {
     THREAD_DONE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+static THREAD_EXIT_CODES: OnceLock<
+    Mutex<HashMap<isize, std::sync::Arc<std::sync::atomic::AtomicU32>>>,
+> = OnceLock::new();
+fn thread_exit_codes()
+-> &'static Mutex<HashMap<isize, std::sync::Arc<std::sync::atomic::AtomicU32>>> {
+    THREAD_EXIT_CODES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 struct ThreadDoneGuard(std::sync::Arc<WinEvent>);
 impl Drop for ThreadDoneGuard {
@@ -1071,6 +1431,133 @@ fn thread_suspend_map() -> &'static Mutex<HashMap<isize, ThreadControl>> {
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+pub extern "win64" fn GetExitCodeThread(handle: isize, code: *mut u32) -> i32 {
+    if code.is_null() {
+        return 0;
+    }
+    let done = thread_done_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&handle)
+        .cloned();
+    let exit_code = thread_exit_codes()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&handle)
+        .cloned();
+    let (Some(done), Some(exit_code)) = (done, exit_code) else {
+        super::ucrt_linux::SetLastError(6);
+        return 0;
+    };
+    let is_done = *done.state.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        *code = if is_done {
+            exit_code.load(std::sync::atomic::Ordering::Acquire)
+        } else {
+            259
+        };
+    }
+    1
+}
+
+pub extern "win64" fn GetThreadPriority(handle: isize) -> i32 {
+    if handle == -2 {
+        return 0;
+    }
+    let tid = thread_suspend_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&handle)
+        .map(|control| control.linux_tid.load(std::sync::atomic::Ordering::Acquire));
+    let Some(tid) = tid.filter(|&tid| tid != 0) else {
+        super::ucrt_linux::SetLastError(6);
+        return i32::MAX;
+    };
+    let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, tid) };
+    (-(nice - 10) * 15 / 19).clamp(-15, 15)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ProcessorNumber {
+    pub group: u16,
+    pub number: u8,
+    pub reserved: u8,
+}
+
+pub extern "win64" fn SetThreadIdealProcessorEx(
+    handle: isize,
+    ideal: *const ProcessorNumber,
+    previous: *mut ProcessorNumber,
+) -> i32 {
+    if handle != -2
+        && !thread_suspend_map()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&handle)
+    {
+        super::ucrt_linux::SetLastError(6);
+        return 0;
+    }
+    if !previous.is_null() {
+        unsafe {
+            *previous = ProcessorNumber::default();
+        }
+    }
+    if !ideal.is_null()
+        && unsafe { (*ideal).group != 0 || (*ideal).number as usize >= libc::CPU_SETSIZE as usize }
+    {
+        super::ucrt_linux::SetLastError(87);
+        return 0;
+    }
+    1
+}
+
+pub extern "win64" fn SetThreadAffinityMask(handle: isize, mask: usize) -> usize {
+    let tid = if handle == -2 {
+        unsafe { libc::syscall(libc::SYS_gettid) as libc::pid_t }
+    } else {
+        thread_suspend_map()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&handle)
+            .map_or(0, |control| {
+                control.linux_tid.load(std::sync::atomic::Ordering::Acquire) as libc::pid_t
+            })
+    };
+    if tid == 0 || mask == 0 {
+        super::ucrt_linux::SetLastError(if mask == 0 { 87 } else { 6 });
+        return 0;
+    }
+    let mut previous: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::sched_getaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &mut previous)
+    } != 0
+    {
+        super::ucrt_linux::SetLastError(87);
+        return 0;
+    }
+    let mut selected: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    let mut old_mask = 0usize;
+    for cpu in 0..libc::CPU_SETSIZE as usize {
+        if unsafe { libc::CPU_ISSET(cpu, &previous) } && cpu < usize::BITS as usize {
+            old_mask |= 1usize << cpu;
+        }
+        if cpu < usize::BITS as usize && mask & (1usize << cpu) != 0 {
+            unsafe {
+                libc::CPU_SET(cpu, &mut selected);
+            }
+        }
+    }
+    if unsafe { libc::sched_setaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &selected) }
+        != 0
+    {
+        super::ucrt_linux::SetLastError(87);
+        return 0;
+    }
+    old_mask
+}
+
 pub(crate) fn set_thread_priority(handle: *mut c_void, priority: i32) -> i32 {
     let tid = if handle as isize == -2 {
         unsafe { libc::syscall(libc::SYS_gettid) as u32 }
@@ -1171,6 +1658,11 @@ pub extern "win64" fn CreateThread(
         unsafe { *tid_out = tid };
     }
     let h = NEXT_HANDLE.fetch_add(4, std::sync::atomic::Ordering::Relaxed);
+    let exit_code = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    thread_exit_codes()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(h, exit_code.clone());
     let suspended = (flags & 0x4) != 0;
     let susp_cnt = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(u32::from(suspended)));
     let linux_tid = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -1204,6 +1696,7 @@ pub extern "win64" fn CreateThread(
     let img_base = crate::runtime::main_image().unwrap_or(0);
     let child_tid = linux_tid.clone();
     let child_running = running.clone();
+    let child_exit_code = exit_code.clone();
     let spawn_result = spawn_win32_thread(16 * 1024 * 1024, move || {
         let _done = ThreadDoneGuard(done_ev);
         let linux_tid = unsafe { libc::syscall(libc::SYS_gettid) as u32 };
@@ -1222,7 +1715,7 @@ pub extern "win64" fn CreateThread(
             let _running = ThreadRunningGuard(child_running);
             let func: unsafe extern "win64" fn(usize) -> u32 =
                 unsafe { std::mem::transmute(start) };
-            unsafe { func(param) };
+            child_exit_code.store(unsafe { func(param) }, std::sync::atomic::Ordering::Release);
         }
     });
     if let Err(error) = spawn_result {
@@ -1232,6 +1725,10 @@ pub extern "win64" fn CreateThread(
             .unwrap_or_else(|e| e.into_inner())
             .remove(&h);
         thread_done_map()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&h);
+        thread_exit_codes()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&h);
@@ -1393,6 +1890,124 @@ pub extern "win64" fn wsa_fail() -> i32 {
     -1
 }
 
+pub extern "win64" fn socket(af: i32, ty: i32, protocol: i32) -> isize {
+    unsafe { libc::socket(af, ty, protocol) as isize }
+}
+pub extern "win64" fn accept_socket(s: isize, addr: *mut libc::sockaddr, len: *mut i32) -> isize {
+    let mut linux_len = if len.is_null() { 0 } else { (unsafe { *len }) as libc::socklen_t };
+    let result = unsafe { libc::accept(s as libc::c_int, addr, &mut linux_len) } as isize;
+    if !len.is_null() {
+        unsafe { *len = linux_len as i32 };
+    }
+    result
+}
+pub extern "win64" fn bind_socket(s: isize, addr: *const libc::sockaddr, len: i32) -> i32 {
+    unsafe { libc::bind(s as libc::c_int, addr, len as libc::socklen_t) }
+}
+pub extern "win64" fn getsockname_socket(s: isize, addr: *mut libc::sockaddr, len: *mut i32) -> i32 {
+    if len.is_null() {
+        return -1;
+    }
+    let mut linux_len = unsafe { *len } as libc::socklen_t;
+    let result = unsafe { libc::getsockname(s as libc::c_int, addr, &mut linux_len) };
+    unsafe { *len = linux_len as i32 };
+    result
+}
+pub extern "win64" fn getsockopt_socket(s: isize, level: i32, name: i32, value: *mut c_void, len: *mut i32) -> i32 {
+    if len.is_null() {
+        if !value.is_null() { unsafe { std::ptr::write_bytes(value, 0, 4) }; }
+        return -1;
+    }
+    let mut linux_len = unsafe { *len } as libc::socklen_t;
+    let result = unsafe { libc::getsockopt(s as libc::c_int, level, name, value, &mut linux_len) };
+    unsafe { *len = linux_len as i32 };
+    result
+}
+pub extern "win64" fn htonl(value: u32) -> u32 {
+    unsafe { libc::htonl(value) }
+}
+pub extern "win64" fn htons(value: u16) -> u16 {
+    unsafe { libc::htons(value) }
+}
+pub extern "win64" fn ntohl(value: u32) -> u32 {
+    unsafe { libc::ntohl(value) }
+}
+pub extern "win64" fn ntohs(value: u16) -> u16 {
+    unsafe { libc::ntohs(value) }
+}
+pub extern "win64" fn inet_addr(text: *const c_char) -> u32 {
+    if text.is_null() { return u32::MAX; }
+    let text = unsafe { std::ffi::CStr::from_ptr(text) }.to_string_lossy();
+    let parts = text.split('.').map(|p| p.parse::<u32>().unwrap_or(256)).collect::<Vec<_>>();
+    if parts.len() != 4 || parts.iter().any(|&p| p > 255) { return u32::MAX; }
+    parts[0] | (parts[1] << 8) | (parts[2] << 16) | (parts[3] << 24)
+}
+pub extern "win64" fn listen_socket(s: isize, backlog: i32) -> i32 {
+    unsafe { libc::listen(s as libc::c_int, backlog) }
+}
+pub extern "win64" fn recv_socket(s: isize, buf: *mut c_void, len: i32, flags: i32) -> isize {
+    unsafe { libc::recv(s as libc::c_int, buf, len as usize, flags) as isize }
+}
+pub extern "win64" fn recvfrom_socket(s: isize, buf: *mut c_void, len: i32, flags: i32, addr: *mut libc::sockaddr, addrlen: *mut i32) -> isize {
+    let mut linux_len = if addrlen.is_null() { 0 } else { (unsafe { *addrlen }) as libc::socklen_t };
+    let result = unsafe { libc::recvfrom(s as libc::c_int, buf, len as usize, flags, addr, &mut linux_len) } as isize;
+    if !addrlen.is_null() { unsafe { *addrlen = linux_len as i32 }; }
+    result
+}
+pub extern "win64" fn send_socket(s: isize, buf: *const c_void, len: i32, flags: i32) -> isize {
+    unsafe { libc::send(s as libc::c_int, buf, len as usize, flags) as isize }
+}
+pub extern "win64" fn sendto_socket(s: isize, buf: *const c_void, len: i32, flags: i32, addr: *const libc::sockaddr, addrlen: i32) -> isize {
+    unsafe { libc::sendto(s as libc::c_int, buf, len as usize, flags, addr, addrlen as libc::socklen_t) as isize }
+}
+pub extern "win64" fn shutdown_socket(s: isize, how: i32) -> i32 {
+    unsafe { libc::shutdown(s as libc::c_int, how) }
+}
+pub extern "win64" fn closesocket(s: isize) -> i32 {
+    unsafe { libc::close(s as libc::c_int) }
+}
+pub extern "win64" fn setsockopt_socket(s: isize, level: i32, name: i32, value: *const c_void, len: i32) -> i32 {
+    unsafe { libc::setsockopt(s as libc::c_int, level, name, value, len as libc::socklen_t) }
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct WsaFdSet {
+    pub count: u32,
+    pub sockets: [usize; 64],
+}
+pub extern "win64" fn wsa_fd_is_set(fd: isize, set: *mut WsaFdSet) -> i32 {
+    if set.is_null() { return 0; }
+    let set = unsafe { &*set };
+    i32::from((0..set.count as usize).take_while(|&i| i < set.sockets.len()).any(|i| set.sockets[i] as isize == fd))
+}
+pub extern "win64" fn select_socket(_nfds: i32, read: *mut WsaFdSet, write: *mut WsaFdSet, except: *mut WsaFdSet, timeout: *const libc::timeval) -> i32 {
+    fn to_fd_set(set: *mut WsaFdSet) -> (libc::fd_set, i32) {
+        let mut linux_set = unsafe { std::mem::MaybeUninit::<libc::fd_set>::zeroed().assume_init() };
+        let mut max = -1;
+        if !set.is_null() {
+            let set = unsafe { &*set };
+            for &fd in set.sockets.iter().take(set.count as usize) {
+                let fd = fd as i32;
+                if fd >= 0 {
+                    unsafe { libc::FD_SET(fd, &mut linux_set) };
+                    max = max.max(fd);
+                }
+            }
+        }
+        (linux_set, max)
+    }
+    let (mut r, mut rm) = to_fd_set(read);
+    let (mut w, mut wm) = to_fd_set(write);
+    let (mut e, mut em) = to_fd_set(except);
+    let max = rm.max(wm).max(em);
+    if max < 0 { return 0; }
+    let timeout_ptr = timeout as *mut libc::timeval;
+    unsafe { libc::select(max + 1, &mut r, &mut w, &mut e, timeout_ptr) }
+}
+pub extern "win64" fn gethostbyname(_name: *const c_char) -> *mut c_void {
+    std::ptr::null_mut()
+}
+
 pub extern "win64" fn FlsAlloc(_cb: usize) -> u32 {
     TlsAlloc()
 }
@@ -1525,7 +2140,79 @@ static PCTYPE_TABLE: [u16; 384] = {
     t
 };
 static LC_NAMES: [usize; 6] = [0; 6];
-static LCONV_BUF: [usize; 24] = [0; 24];
+
+#[repr(C)]
+struct CLocaleConv {
+    decimal_point: usize,
+    thousands_sep: usize,
+    grouping: usize,
+    int_curr_symbol: usize,
+    currency_symbol: usize,
+    mon_decimal_point: usize,
+    mon_thousands_sep: usize,
+    mon_grouping: usize,
+    positive_sign: usize,
+    negative_sign: usize,
+    int_frac_digits: i8,
+    frac_digits: i8,
+    p_cs_precedes: i8,
+    p_sep_by_space: i8,
+    n_cs_precedes: i8,
+    n_sep_by_space: i8,
+    p_sign_posn: i8,
+    n_sign_posn: i8,
+    wide_decimal_point: usize,
+    wide_thousands_sep: usize,
+    wide_grouping: usize,
+    wide_int_curr_symbol: usize,
+    wide_currency_symbol: usize,
+    wide_mon_decimal_point: usize,
+    wide_mon_thousands_sep: usize,
+    wide_mon_grouping: usize,
+    wide_positive_sign: usize,
+    wide_negative_sign: usize,
+}
+
+static LCONV_BUF: OnceLock<CLocaleConv> = OnceLock::new();
+static C_DECIMAL_POINT: &[u8] = b".\0";
+static C_EMPTY: &[u8] = b"\0";
+static W_DECIMAL_POINT: [u16; 2] = [b'.' as u16, 0];
+static W_EMPTY: [u16; 1] = [0];
+
+fn c_localeconv_data() -> CLocaleConv {
+    let empty = C_EMPTY.as_ptr() as usize;
+    let wide_empty = W_EMPTY.as_ptr() as usize;
+    CLocaleConv {
+        decimal_point: C_DECIMAL_POINT.as_ptr() as usize,
+        thousands_sep: empty,
+        grouping: empty,
+        int_curr_symbol: empty,
+        currency_symbol: empty,
+        mon_decimal_point: empty,
+        mon_thousands_sep: empty,
+        mon_grouping: empty,
+        positive_sign: empty,
+        negative_sign: empty,
+        int_frac_digits: 127,
+        frac_digits: 127,
+        p_cs_precedes: 127,
+        p_sep_by_space: 127,
+        n_cs_precedes: 127,
+        n_sep_by_space: 127,
+        p_sign_posn: 127,
+        n_sign_posn: 127,
+        wide_decimal_point: W_DECIMAL_POINT.as_ptr() as usize,
+        wide_thousands_sep: wide_empty,
+        wide_grouping: wide_empty,
+        wide_int_curr_symbol: wide_empty,
+        wide_currency_symbol: wide_empty,
+        wide_mon_decimal_point: wide_empty,
+        wide_mon_thousands_sep: wide_empty,
+        wide_mon_grouping: wide_empty,
+        wide_positive_sign: wide_empty,
+        wide_negative_sign: wide_empty,
+    }
+}
 
 pub extern "win64" fn pctype_func() -> *const u16 {
     unsafe { PCTYPE_TABLE.as_ptr().add(128) }
@@ -1546,7 +2233,7 @@ pub extern "win64" fn c_setlocale(_cat: i32, _loc: *const c_char) -> *const c_ch
     b"C\0".as_ptr().cast()
 }
 pub extern "win64" fn c_localeconv() -> *const usize {
-    LCONV_BUF.as_ptr()
+    std::ptr::from_ref(LCONV_BUF.get_or_init(c_localeconv_data)).cast()
 }
 pub extern "win64" fn lock_locales() {}
 pub extern "win64" fn unlock_locales() {}
@@ -2037,6 +2724,87 @@ pub extern "win64" fn GetLocalTime(st: *mut u16) {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SystemTime {
+    pub year: u16,
+    pub month: u16,
+    pub day_of_week: u16,
+    pub day: u16,
+    pub hour: u16,
+    pub minute: u16,
+    pub second: u16,
+    pub milliseconds: u16,
+}
+
+pub extern "win64" fn GetSystemTime(out: *mut SystemTime) {
+    if out.is_null() { return; }
+    let mut tv = libc::timeval { tv_sec: 0, tv_usec: 0 };
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
+    unsafe {
+        libc::gettimeofday(&mut tv, std::ptr::null_mut());
+        libc::gmtime_r(&tv.tv_sec, tm.as_mut_ptr());
+        let tm = tm.assume_init();
+        *out = SystemTime {
+            year: (tm.tm_year + 1900) as u16,
+            month: (tm.tm_mon + 1) as u16,
+            day_of_week: tm.tm_wday as u16,
+            day: tm.tm_mday as u16,
+            hour: tm.tm_hour as u16,
+            minute: tm.tm_min as u16,
+            second: tm.tm_sec as u16,
+            milliseconds: (tv.tv_usec / 1000) as u16,
+        };
+    }
+}
+pub extern "win64" fn FileTimeToSystemTime(src: *const FileTime, dst: *mut SystemTime) -> i32 {
+    if src.is_null() || dst.is_null() { return 0; }
+    let ticks = unsafe { ((*src).lo as u64) | ((*src).hi as u64) << 32 };
+    if ticks < 116_444_736_000_000_000 { unsafe { *dst = SystemTime::default(); }; return 0; }
+    let unix_ns = (ticks - 116_444_736_000_000_000) * 100;
+    let sec = (unix_ns / 1_000_000_000) as libc::time_t;
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
+    if unsafe { libc::gmtime_r(&sec, tm.as_mut_ptr()) }.is_null() { return 0; }
+    let tm = unsafe { tm.assume_init() };
+    unsafe {
+        *dst = SystemTime {
+            year: (tm.tm_year + 1900) as u16,
+            month: (tm.tm_mon + 1) as u16,
+            day_of_week: tm.tm_wday as u16,
+            day: tm.tm_mday as u16,
+            hour: tm.tm_hour as u16,
+            minute: tm.tm_min as u16,
+            second: tm.tm_sec as u16,
+            milliseconds: ((unix_ns / 1_000_000) % 1000) as u16,
+        };
+    }
+    1
+}
+pub extern "win64" fn SystemTimeToFileTime(src: *const SystemTime, dst: *mut FileTime) -> i32 {
+    if src.is_null() || dst.is_null() { return 0; }
+    let src = unsafe { &*src };
+    let mut tm = unsafe { std::mem::MaybeUninit::<libc::tm>::zeroed().assume_init() };
+    tm.tm_year = src.year as c_int - 1900;
+    tm.tm_mon = src.month as c_int - 1;
+    tm.tm_mday = src.day as c_int;
+    tm.tm_hour = src.hour as c_int;
+    tm.tm_min = src.minute as c_int;
+    tm.tm_sec = src.second as c_int;
+    tm.tm_isdst = 0;
+    let sec = unsafe { libc::timegm(&mut tm) };
+    if sec == -1 { return 0; }
+    let ticks = 116_444_736_000_000_000u64
+        .saturating_add((sec as u64).saturating_mul(10_000_000))
+        .saturating_add(src.milliseconds as u64 * 10_000);
+    unsafe { *dst = FileTime { lo: ticks as u32, hi: (ticks >> 32) as u32 } };
+    1
+}
+pub extern "win64" fn LocalFileTimeToFileTime(src: *const FileTime, dst: *mut FileTime) -> i32 {
+    if src.is_null() || dst.is_null() { return 0; }
+    unsafe { dst.write_unaligned(src.read_unaligned()) };
+    1
+}
+
 pub extern "win64" fn GetLogicalDrives() -> u32 {
     // D: (3), G: (6), S: (18), T: (19), X: (23)
     (1 << 3) | (1 << 6) | (1 << 18) | (1 << 19) | (1 << 23)
@@ -2236,6 +3004,187 @@ pub extern "win64" fn SwitchToThread() -> i32 {
 }
 pub extern "win64" fn LocalFree(_ptr: *mut c_void) -> *mut c_void {
     std::ptr::null_mut()
+}
+
+pub extern "win64" fn GetDateFormatEx(
+    _locale: *const u16,
+    _flags: u32,
+    date: *const SystemTime,
+    _format: *const u16,
+    output: *mut u16,
+    capacity: i32,
+    _calendar: *const u16,
+) -> i32 {
+    let date = if date.is_null() {
+        let mut now = SystemTime::default();
+        GetSystemTime(&mut now);
+        now
+    } else { unsafe { *date } };
+    let text = format!("{:04}-{:02}-{:02}", date.year, date.month, date.day);
+    let utf16: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    if output.is_null() || capacity < utf16.len() as i32 { return utf16.len() as i32; }
+    unsafe { std::ptr::copy_nonoverlapping(utf16.as_ptr(), output, utf16.len()) };
+    utf16.len() as i32
+}
+pub extern "win64" fn GetTimeFormatEx(
+    _locale: *const u16,
+    _flags: u32,
+    time: *const SystemTime,
+    _format: *const u16,
+    output: *mut u16,
+    capacity: i32,
+) -> i32 {
+    let time = if time.is_null() {
+        let mut now = SystemTime::default();
+        GetSystemTime(&mut now);
+        now
+    } else { unsafe { *time } };
+    let text = format!("{:02}:{:02}:{:02}", time.hour, time.minute, time.second);
+    let utf16: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    if output.is_null() || capacity < utf16.len() as i32 { return utf16.len() as i32; }
+    unsafe { std::ptr::copy_nonoverlapping(utf16.as_ptr(), output, utf16.len()) };
+    utf16.len() as i32
+}
+pub extern "win64" fn lstrcmpW(a: *const u16, b: *const u16) -> i32 {
+    let a = wide_to_string(a);
+    let b = wide_to_string(b);
+    if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+pub extern "win64" fn SetNamedPipeHandleState(_pipe: isize, mode: *mut u32, max: *mut u32, timeout: *mut u32) -> i32 {
+    if !mode.is_null() { unsafe { *mode = 0 }; }
+    if !max.is_null() { unsafe { *max = 0 }; }
+    if !timeout.is_null() { unsafe { *timeout = 0 }; }
+    1
+}
+pub extern "win64" fn WaitNamedPipeW(_name: *const u16, _timeout: u32) -> i32 { 0 }
+pub extern "win64" fn DeleteFileW(name: *const u16) -> i32 {
+    let path = resolve_xbox_path(&wide_to_string(name));
+    i32::from(std::fs::remove_file(path).is_ok())
+}
+pub extern "win64" fn RemoveDirectoryW(name: *const u16) -> i32 {
+    let path = resolve_xbox_path(&wide_to_string(name));
+    i32::from(std::fs::remove_dir(path).is_ok())
+}
+pub extern "win64" fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32 {
+    let source = resolve_xbox_path(&wide_to_string(from));
+    let dest = resolve_xbox_path(&wide_to_string(to));
+    if flags & 1 != 0 && dest.exists() { let _ = std::fs::remove_file(&dest); }
+    i32::from(std::fs::rename(source, dest).is_ok())
+}
+pub extern "win64" fn FlushFileBuffers(handle: isize) -> i32 {
+    let mut map = handles().lock().unwrap_or_else(|e| e.into_inner());
+    match map.get_mut(&handle) {
+        Some(file) => i32::from(file.flush().is_ok()),
+        None => 0,
+    }
+}
+pub extern "win64" fn GlobalFree(ptr: *mut c_void) -> *mut c_void {
+    if ptr.is_null() { return ptr; }
+    std::ptr::null_mut()
+}
+pub extern "win64" fn SetFilePointer(handle: isize, distance: i32, high: *mut i32, method: u32) -> u32 {
+    let mut map = handles().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(file) = map.get_mut(&handle) else { return u32::MAX };
+    let high_value = if high.is_null() { 0 } else { (unsafe { *high }) as i32 };
+    let seek = match method {
+        0 => SeekFrom::Start((((high_value as u32 as u64) << 32) | (distance as u32 as u64))),
+        1 => SeekFrom::Current(distance as i64),
+        2 => SeekFrom::End(distance as i64),
+        _ => return u32::MAX,
+    };
+    match file.seek(seek) {
+        Ok(pos) => {
+            if !high.is_null() { unsafe { *high = (pos >> 32) as i32 }; }
+            pos as u32
+        }
+        Err(_) => u32::MAX,
+    }
+}
+pub extern "win64" fn DisassociateCurrentThreadFromCallback(_context: *mut c_void) {}
+pub extern "win64" fn GetProcessId(handle: isize) -> u32 {
+    if handle == -1 || handle == -2 { return unsafe { libc::getpid() } as u32; }
+    thread_suspend_map().lock().unwrap_or_else(|e| e.into_inner()).get(&handle).map_or(0, |_| unsafe { libc::getpid() } as u32)
+}
+pub extern "win64" fn GetModuleHandleExW(_flags: u32, name: *const u16, module: *mut isize) -> i32 {
+    if module.is_null() { return 0; }
+    if name.is_null() {
+        unsafe { *module = 0x400000 };
+    } else {
+        unsafe { *module = 0x400000 };
+    }
+    1
+}
+#[repr(C)]
+pub struct PropVariant {
+    pub vt: u16,
+    pub reserved1: u16,
+    pub reserved2: u16,
+    pub reserved3: u16,
+    pub value: u64,
+}
+pub extern "win64" fn PropVariantClear(value: *mut PropVariant) -> i32 {
+    if value.is_null() { return 0x8000_4005u32 as i32; }
+    unsafe { std::ptr::write_bytes(value, 0, 1) };
+    0
+}
+
+pub extern "win64" fn WinHttpQueryOption(_handle: isize, _option: u32, value: *mut c_void, length: *mut u32) -> i32 {
+    if !length.is_null() { unsafe { *length = 0 }; }
+    if !value.is_null() { unsafe { std::ptr::write_bytes(value, 0, 4) }; }
+    0
+}
+pub extern "win64" fn WinHttpCrackUrl(_url: *const u16, _length: u32, _flags: u32, components: *mut c_void) -> i32 {
+    if !components.is_null() { unsafe { std::ptr::write_bytes(components, 0, 60) }; }
+    0
+}
+pub extern "win64" fn CertOpenSystemStoreW(_provider: isize, _name: *const u16) -> isize { 0x30001 }
+pub extern "win64" fn CertCloseStore(_store: isize, _flags: u32) -> i32 { 1 }
+pub extern "win64" fn CertFindChainInStore(
+    _store: isize,
+    _encoding: u32,
+    _find_flags: u32,
+    _find_type: u32,
+    _find_param: *const c_void,
+    _prev_chain: *mut c_void,
+) -> *mut c_void { std::ptr::null_mut() }
+pub extern "win64" fn CertFreeCertificateChain(_chain: *mut c_void) {}
+pub extern "win64" fn EventRegister(_provider: *const [u8; 16], _callback: usize, _context: *mut c_void, handle: *mut u64) -> u32 {
+    if !handle.is_null() { unsafe { *handle = 1 }; }
+    0
+}
+pub extern "win64" fn EventSetInformation(_handle: u64, _class: i32, data: *const c_void, size: u32) -> u32 {
+    if data.is_null() && size != 0 { return 87; }
+    87
+}
+pub extern "win64" fn EventWriteTransfer(_handle: u64, _descriptor: *const c_void, activity: *const [u8; 16], related: *const [u8; 16], count: u32, data: *const c_void) -> u32 {
+    if count != 0 && (activity.is_null() || related.is_null() || data.is_null()) { return 87; }
+    0
+}
+pub extern "win64" fn EventUnregister(_handle: u64) -> u32 { 0 }
+pub extern "win64" fn WerRegisterFile(file: *const u16, _type: u32, flags: u32) -> i32 {
+    i32::from(!file.is_null() && flags & 1 == 0)
+}
+pub extern "win64" fn MFStartup(_version: u32, _flags: u32) -> i32 { 0x8000_4001u32 as i32 }
+pub extern "win64" fn MFShutdown() -> i32 { 0 }
+pub extern "win64" fn MFCreateAttributes(output: *mut isize, initial: u32) -> i32 {
+    if !output.is_null() { unsafe { *output = 0 }; }
+    let _ = initial;
+    0x8000_4001u32 as i32
+}
+pub extern "win64" fn MFCreateMediaType(output: *mut isize) -> i32 {
+    if !output.is_null() { unsafe { *output = 0 }; }
+    0x8000_4001u32 as i32
+}
+pub extern "win64" fn MFCreateSourceResolver(output: *mut isize) -> i32 {
+    if !output.is_null() { unsafe { *output = 0 }; }
+    0x8000_4001u32 as i32
+}
+pub extern "win64" fn MFGetSystemTime() -> u64 {
+    file_time_from_system(std::time::SystemTime::now())
+}
+pub extern "win64" fn MFCreateSourceReaderFromMediaSource(_source: *mut c_void, _config: *mut c_void, output: *mut isize) -> i32 {
+    if !output.is_null() { unsafe { *output = 0 }; }
+    0x8000_4001u32 as i32
 }
 
 #[repr(C)]
@@ -2896,6 +3845,7 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-memory-l1-1-0.dll",
             "api-ms-win-core-string-l1-1-0.dll",
             "api-ms-win-core-localization-l1-2-3.dll",
+            "api-ms-win-core-libraryloader-l1-2-0.dll",
             "api-ms-win-core-processtopology-l1-1-0.dll",
             "api-ms-win-core-processthreads-l1-1-2.dll",
             "api-ms-win-core-processenvironment-l1-1-0.dll",
@@ -2936,6 +3886,28 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-file-l1-2-0.dll",
             "api-ms-win-core-file-l2-1-0.dll",
             "api-ms-win-core-processthreads-l1-1-0.dll",
+            "api-ms-win-core-processthreads-l1-1-1.dll",
+            "api-ms-win-core-libraryloader-l1-2-1.dll",
+            "api-ms-win-core-libraryloader-l1-2-2.dll",
+            "api-ms-win-core-windowserrorreporting-l1-1-0.dll",
+            "api-ms-win-core-timezone-l1-1-0.dll",
+            "api-ms-win-core-datetime-l1-1-0.dll",
+            "api-ms-win-core-datetime-l1-1-1.dll",
+            "api-ms-win-core-file-l1-1-1.dll",
+            "api-ms-win-core-file-l1-1-2.dll",
+            "api-ms-win-core-file-l1-2-1.dll",
+            "api-ms-win-core-file-l1-2-2.dll",
+            "api-ms-win-core-processthreads-l1-1-2.dll",
+            "api-ms-win-core-realtime-l1-1-0.dll",
+            "api-ms-win-core-string-l1-1-0.dll",
+            "api-ms-win-core-string-obsolete-l1-1-0.dll",
+            "api-ms-win-core-namedpipe-l1-1-0.dll",
+            "api-ms-win-core-namedpipe-l1-2-0.dll",
+            "api-ms-win-core-com-l1-1-1.dll",
+            "api-ms-win-core-processtopology-obsolete-l1-1-0.dll",
+            "crypt32.dll",
+            "mfplat.dll",
+            "mfreadwrite.dll",
         ],
         exports: vec![
             HleExport {
@@ -3942,6 +4914,8 @@ pub(crate) fn module() -> HleModule {
                 name: "WinHttpCloseHandle",
                 address: winhttp_one as *const () as usize,
             },
+            HleExport { name: "WinHttpQueryOption", address: WinHttpQueryOption as *const () as usize },
+            HleExport { name: "WinHttpCrackUrl", address: WinHttpCrackUrl as *const () as usize },
             HleExport {
                 name: "WSAStartup",
                 address: wsa_startup as *const () as usize,
@@ -3956,11 +4930,11 @@ pub(crate) fn module() -> HleModule {
             },
             HleExport {
                 name: "socket",
-                address: wsa_fail as *const () as usize,
+                address: socket as *const () as usize,
             },
             HleExport {
                 name: "closesocket",
-                address: winhttp_zero as *const () as usize,
+                address: closesocket as *const () as usize,
             },
             HleExport {
                 name: "connect",
@@ -3968,35 +4942,35 @@ pub(crate) fn module() -> HleModule {
             },
             HleExport {
                 name: "send",
-                address: wsa_fail as *const () as usize,
+                address: send_socket as *const () as usize,
             },
             HleExport {
                 name: "recv",
-                address: wsa_fail as *const () as usize,
+                address: recv_socket as *const () as usize,
             },
             HleExport {
                 name: "sendto",
-                address: wsa_fail as *const () as usize,
+                address: sendto_socket as *const () as usize,
             },
             HleExport {
                 name: "recvfrom",
-                address: wsa_fail as *const () as usize,
+                address: recvfrom_socket as *const () as usize,
             },
             HleExport {
                 name: "bind",
-                address: wsa_fail as *const () as usize,
+                address: bind_socket as *const () as usize,
             },
             HleExport {
                 name: "listen",
-                address: wsa_fail as *const () as usize,
+                address: listen_socket as *const () as usize,
             },
             HleExport {
                 name: "accept",
-                address: wsa_fail as *const () as usize,
+                address: accept_socket as *const () as usize,
             },
             HleExport {
                 name: "select",
-                address: wsa_fail as *const () as usize,
+                address: select_socket as *const () as usize,
             },
             HleExport {
                 name: "ioctlsocket",
@@ -4004,12 +4978,36 @@ pub(crate) fn module() -> HleModule {
             },
             HleExport {
                 name: "setsockopt",
-                address: winhttp_zero as *const () as usize,
+                address: setsockopt_socket as *const () as usize,
             },
             HleExport {
                 name: "getsockopt",
-                address: winhttp_zero as *const () as usize,
+                address: getsockopt_socket as *const () as usize,
             },
+            HleExport { name: "getsockname", address: getsockname_socket as *const () as usize },
+            HleExport { name: "shutdown", address: shutdown_socket as *const () as usize },
+            HleExport { name: "htonl", address: htonl as *const () as usize },
+            HleExport { name: "htons", address: htons as *const () as usize },
+            HleExport { name: "inet_addr", address: inet_addr as *const () as usize },
+            HleExport { name: "gethostbyname", address: gethostbyname as *const () as usize },
+            HleExport { name: "__WSAFDIsSet", address: wsa_fd_is_set as *const () as usize },
+            HleExport { name: "#1", address: accept_socket as *const () as usize },
+            HleExport { name: "#2", address: bind_socket as *const () as usize },
+            HleExport { name: "#6", address: getsockname_socket as *const () as usize },
+            HleExport { name: "#7", address: getsockopt_socket as *const () as usize },
+            HleExport { name: "#9", address: htonl as *const () as usize },
+            HleExport { name: "#10", address: htons as *const () as usize },
+            HleExport { name: "#11", address: inet_addr as *const () as usize },
+            HleExport { name: "#13", address: listen_socket as *const () as usize },
+            HleExport { name: "#16", address: recv_socket as *const () as usize },
+            HleExport { name: "#17", address: recvfrom_socket as *const () as usize },
+            HleExport { name: "#18", address: select_socket as *const () as usize },
+            HleExport { name: "#19", address: send_socket as *const () as usize },
+            HleExport { name: "#20", address: sendto_socket as *const () as usize },
+            HleExport { name: "#21", address: setsockopt_socket as *const () as usize },
+            HleExport { name: "#22", address: shutdown_socket as *const () as usize },
+            HleExport { name: "#52", address: gethostbyname as *const () as usize },
+            HleExport { name: "#151", address: wsa_fd_is_set as *const () as usize },
             HleExport {
                 name: "getaddrinfo",
                 address: wsa_fail as *const () as usize,
@@ -4018,11 +5016,147 @@ pub(crate) fn module() -> HleModule {
                 name: "freeaddrinfo",
                 address: winhttp_zero as *const () as usize,
             },
+            HleExport {
+                name: "RtlCaptureStackBackTrace",
+                address: RtlCaptureStackBackTrace as *const () as usize,
+            },
+            HleExport {
+                name: "AddVectoredExceptionHandler",
+                address: AddVectoredExceptionHandler as *const () as usize,
+            },
+            HleExport {
+                name: "RemoveVectoredExceptionHandler",
+                address: RemoveVectoredExceptionHandler as *const () as usize,
+            },
+            HleExport {
+                name: "FreeLibraryWhenCallbackReturns",
+                address: FreeLibraryWhenCallbackReturns as *const () as usize,
+            },
+            HleExport {
+                name: "CompareStringEx",
+                address: super::ucrt_linux::CompareStringEx as *const () as usize,
+            },
+            HleExport {
+                name: "GetStringTypeW",
+                address: super::ucrt_linux::GetStringTypeW as *const () as usize,
+            },
+            HleExport {
+                name: "LCMapStringEx",
+                address: super::ucrt_linux::LCMapStringEx as *const () as usize,
+            },
+            HleExport {
+                name: "GetLocaleInfoEx",
+                address: super::ucrt_linux::GetLocaleInfoEx as *const () as usize,
+            },
+            HleExport {
+                name: "LocaleNameToLCID",
+                address: super::ucrt_linux::LocaleNameToLCID as *const () as usize,
+            },
+            HleExport {
+                name: "FormatMessageA",
+                address: super::ucrt_linux::FormatMessageA as *const () as usize,
+            },
+            HleExport {
+                name: "GetDiskFreeSpaceExW",
+                address: GetDiskFreeSpaceExW as *const () as usize,
+            },
+            HleExport {
+                name: "GetFileInformationByHandle",
+                address: GetFileInformationByHandle as *const () as usize,
+            },
+            HleExport {
+                name: "SetEndOfFile",
+                address: SetEndOfFile as *const () as usize,
+            },
+            HleExport {
+                name: "SetFileAttributesW",
+                address: SetFileAttributesW as *const () as usize,
+            },
+            HleExport {
+                name: "SetFileTime",
+                address: SetFileTime as *const () as usize,
+            },
+            HleExport {
+                name: "GetTempPathW",
+                address: GetTempPathW as *const () as usize,
+            },
+            HleExport {
+                name: "CreateHardLinkW",
+                address: CreateHardLinkW as *const () as usize,
+            },
+            HleExport {
+                name: "CoCreateGuid",
+                address: CoCreateGuid as *const () as usize,
+            },
+            HleExport {
+                name: "StringFromGUID2",
+                address: StringFromGUID2 as *const () as usize,
+            },
+            HleExport {
+                name: "CreateSymbolicLinkW",
+                address: CreateSymbolicLinkW as *const () as usize,
+            },
+            HleExport {
+                name: "CopyFile2",
+                address: CopyFile2 as *const () as usize,
+            },
+            HleExport {
+                name: "GetExitCodeThread",
+                address: GetExitCodeThread as *const () as usize,
+            },
+            HleExport {
+                name: "GetThreadPriority",
+                address: GetThreadPriority as *const () as usize,
+            },
+            HleExport {
+                name: "SetThreadIdealProcessorEx",
+                address: SetThreadIdealProcessorEx as *const () as usize,
+            },
+            HleExport {
+                name: "SetThreadAffinityMask",
+                address: SetThreadAffinityMask as *const () as usize,
+            },
+            HleExport { name: "FileTimeToSystemTime", address: FileTimeToSystemTime as *const () as usize },
+            HleExport { name: "SystemTimeToFileTime", address: SystemTimeToFileTime as *const () as usize },
+            HleExport { name: "GetSystemTime", address: GetSystemTime as *const () as usize },
+            HleExport { name: "GetDateFormatEx", address: GetDateFormatEx as *const () as usize },
+            HleExport { name: "GetTimeFormatEx", address: GetTimeFormatEx as *const () as usize },
+            HleExport { name: "lstrcmpW", address: lstrcmpW as *const () as usize },
+            HleExport { name: "SetNamedPipeHandleState", address: SetNamedPipeHandleState as *const () as usize },
+            HleExport { name: "WaitNamedPipeW", address: WaitNamedPipeW as *const () as usize },
+            HleExport { name: "DeleteFileW", address: DeleteFileW as *const () as usize },
+            HleExport { name: "FlushFileBuffers", address: FlushFileBuffers as *const () as usize },
+            HleExport { name: "LocalFileTimeToFileTime", address: LocalFileTimeToFileTime as *const () as usize },
+            HleExport { name: "RemoveDirectoryW", address: RemoveDirectoryW as *const () as usize },
+            HleExport { name: "MoveFileExW", address: MoveFileExW as *const () as usize },
+            HleExport { name: "GlobalFree", address: GlobalFree as *const () as usize },
+            HleExport { name: "SetFilePointer", address: SetFilePointer as *const () as usize },
+            HleExport { name: "DisassociateCurrentThreadFromCallback", address: DisassociateCurrentThreadFromCallback as *const () as usize },
+            HleExport { name: "GetProcessId", address: GetProcessId as *const () as usize },
+            HleExport { name: "GetModuleHandleExW", address: GetModuleHandleExW as *const () as usize },
+            HleExport { name: "PropVariantClear", address: PropVariantClear as *const () as usize },
+            HleExport { name: "CertOpenSystemStoreW", address: CertOpenSystemStoreW as *const () as usize },
+            HleExport { name: "CertCloseStore", address: CertCloseStore as *const () as usize },
+            HleExport { name: "CertFindChainInStore", address: CertFindChainInStore as *const () as usize },
+            HleExport { name: "CertFreeCertificateChain", address: CertFreeCertificateChain as *const () as usize },
+            HleExport { name: "EventRegister", address: EventRegister as *const () as usize },
+            HleExport { name: "EventSetInformation", address: EventSetInformation as *const () as usize },
+            HleExport { name: "EventWriteTransfer", address: EventWriteTransfer as *const () as usize },
+            HleExport { name: "EventUnregister", address: EventUnregister as *const () as usize },
+            HleExport { name: "WerRegisterFile", address: WerRegisterFile as *const () as usize },
+            HleExport { name: "MFStartup", address: MFStartup as *const () as usize },
+            HleExport { name: "MFShutdown", address: MFShutdown as *const () as usize },
+            HleExport { name: "MFCreateAttributes", address: MFCreateAttributes as *const () as usize },
+            HleExport { name: "MFCreateMediaType", address: MFCreateMediaType as *const () as usize },
+            HleExport { name: "MFCreateSourceResolver", address: MFCreateSourceResolver as *const () as usize },
+            HleExport { name: "MFGetSystemTime", address: MFGetSystemTime as *const () as usize },
+            HleExport { name: "MFCreateSourceReaderFromMediaSource", address: MFCreateSourceReaderFromMediaSource as *const () as usize },
         ],
     }
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct FileTime {
     pub lo: u32,
     pub hi: u32,
@@ -4089,12 +5223,243 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
 
+    #[test]
+    fn localeconv_returns_complete_c_locale_strings() {
+        let pointer = c_localeconv();
+        assert!(!pointer.is_null());
+        let locale = unsafe { &*pointer.cast::<CLocaleConv>() };
+        let narrow_fields = [
+            (locale.decimal_point, b"." as &[u8]),
+            (locale.thousands_sep, b""),
+            (locale.grouping, b""),
+            (locale.int_curr_symbol, b""),
+            (locale.currency_symbol, b""),
+            (locale.mon_decimal_point, b""),
+            (locale.mon_thousands_sep, b""),
+            (locale.mon_grouping, b""),
+            (locale.positive_sign, b""),
+            (locale.negative_sign, b""),
+        ];
+        for (field, expected) in narrow_fields {
+            assert_ne!(field, 0);
+            let value = unsafe { std::ffi::CStr::from_ptr(field as *const c_char) };
+            assert_eq!(value.to_bytes(), expected);
+        }
+        assert_eq!(
+            [
+                locale.int_frac_digits,
+                locale.frac_digits,
+                locale.p_cs_precedes,
+                locale.p_sep_by_space,
+                locale.n_cs_precedes,
+                locale.n_sep_by_space,
+                locale.p_sign_posn,
+                locale.n_sign_posn,
+            ],
+            [127; 8]
+        );
+
+        let wide_fields = [
+            (locale.wide_decimal_point, &[b'.' as u16][..]),
+            (locale.wide_thousands_sep, &[][..]),
+            (locale.wide_grouping, &[][..]),
+            (locale.wide_int_curr_symbol, &[][..]),
+            (locale.wide_currency_symbol, &[][..]),
+            (locale.wide_mon_decimal_point, &[][..]),
+            (locale.wide_mon_thousands_sep, &[][..]),
+            (locale.wide_mon_grouping, &[][..]),
+            (locale.wide_positive_sign, &[][..]),
+            (locale.wide_negative_sign, &[][..]),
+        ];
+        for (field, expected) in wide_fields {
+            assert_ne!(field, 0);
+            let mut value = Vec::new();
+            let mut terminated = false;
+            for index in 0..4 {
+                let unit = unsafe { (field as *const u16).add(index).read() };
+                if unit == 0 {
+                    terminated = true;
+                    break;
+                }
+                value.push(unit);
+            }
+            assert!(terminated, "wide locale string was not NUL-terminated");
+            assert_eq!(value.as_slice(), expected);
+        }
+    }
+
     struct ThreadGate {
         started: Sender<()>,
         release: Receiver<()>,
     }
 
     static WORK_CALLBACK_FINISHED: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "win64" fn return_thread_code(_param: usize) -> u32 {
+        42
+    }
+    unsafe extern "win64" fn ignore_vectored_exception(_info: *mut c_void) -> i32 {
+        0
+    }
+
+    #[test]
+    fn file_helpers_cover_metadata_truncation_links_and_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.bin");
+        let copied = dir.path().join("copied.bin");
+        let hard = dir.path().join("hard.bin");
+        let symbolic = dir.path().join("symbolic.bin");
+        let wide = |path: &std::path::Path| {
+            path.to_string_lossy()
+                .encode_utf16()
+                .chain([0])
+                .collect::<Vec<_>>()
+        };
+        let source_w = wide(&source);
+        let mut handle = CreateFileW(
+            source_w.as_ptr(),
+            0x4000_0000,
+            0,
+            std::ptr::null_mut(),
+            2,
+            0,
+            0,
+        );
+        assert_ne!(handle, -1);
+        let payload = b"hello world";
+        assert_eq!(
+            WriteFile(
+                handle,
+                payload.as_ptr(),
+                payload.len() as u32,
+                std::ptr::null_mut(),
+                std::ptr::null_mut()
+            ),
+            1
+        );
+        assert_eq!(SetFilePointerEx(handle, 5, std::ptr::null_mut(), 0), 1);
+        assert_eq!(SetEndOfFile(handle), 1);
+        let mut info = [0u8; 52];
+        assert_eq!(GetFileInformationByHandle(handle, info.as_mut_ptr()), 1);
+        assert_eq!(u32::from_le_bytes(info[36..40].try_into().unwrap()), 5);
+        assert_eq!(
+            SetFileTime(handle, std::ptr::null(), std::ptr::null(), std::ptr::null()),
+            1
+        );
+        assert_eq!(CloseHandle(handle), 1);
+
+        assert_eq!(
+            GetDiskFreeSpaceExW(
+                source_w.as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut()
+            ),
+            1
+        );
+        let copied_w = wide(&copied);
+        let hard_w = wide(&hard);
+        let symbolic_w = wide(&symbolic);
+        assert_eq!(
+            CopyFile2(source_w.as_ptr(), copied_w.as_ptr(), std::ptr::null()),
+            0
+        );
+        assert_eq!(
+            CreateHardLinkW(hard_w.as_ptr(), copied_w.as_ptr(), std::ptr::null_mut()),
+            1
+        );
+        assert_eq!(
+            CreateSymbolicLinkW(symbolic_w.as_ptr(), copied_w.as_ptr(), 0),
+            1
+        );
+        assert_eq!(SetFileAttributesW(copied_w.as_ptr(), 1), 1);
+        assert_eq!(SetFileAttributesW(copied_w.as_ptr(), 0x80), 1);
+
+        let mut temp = [0u16; 32];
+        let len = GetTempPathW(temp.len() as u32, temp.as_mut_ptr());
+        assert_eq!(String::from_utf16(&temp[..len as usize]).unwrap(), "/tmp/");
+    }
+
+    #[test]
+    fn guid_helpers_generate_and_format_windows_guids() {
+        let known = [
+            0x78, 0x56, 0x34, 0x12, 0xbc, 0x9a, 0xf0, 0xde, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
+            0x77, 0x88,
+        ];
+        let mut output = [0u16; 39];
+        assert_eq!(StringFromGUID2(&known, output.as_mut_ptr(), 39), 39);
+        assert_eq!(
+            String::from_utf16(&output[..38]).unwrap(),
+            "{12345678-9ABC-DEF0-1122-334455667788}"
+        );
+        assert_eq!(output[38], 0);
+        assert_eq!(StringFromGUID2(&known, output.as_mut_ptr(), 38), 0);
+        assert_eq!(CoCreateGuid(std::ptr::null_mut()), 0x8000_4003u32 as i32);
+
+        let mut generated = [0u8; 16];
+        assert_eq!(CoCreateGuid(&mut generated), 0);
+        assert_eq!(generated[6] & 0xf0, 0x40);
+        assert_eq!(generated[8] & 0xc0, 0x80);
+        assert_eq!(
+            StringFromGUID2(&generated, output.as_mut_ptr(), output.len() as i32),
+            39
+        );
+        assert_eq!(output[0], b'{' as u16);
+        assert_eq!(output[38], 0);
+    }
+
+    #[test]
+    fn thread_and_runtime_helpers_report_state_and_tokens() {
+        let thread = CreateThread(
+            std::ptr::null_mut(),
+            0,
+            return_thread_code as usize,
+            0,
+            0,
+            std::ptr::null_mut(),
+        );
+        assert_ne!(thread, 0);
+        assert_eq!(WaitForSingleObject(thread, u32::MAX), 0);
+        let mut exit_code = 0;
+        assert_eq!(GetExitCodeThread(thread, &mut exit_code), 1);
+        assert_eq!(exit_code, 42);
+        assert_ne!(GetThreadPriority(thread), i32::MAX);
+        assert_eq!(CloseHandle(thread), 1);
+        let mut old_processor = ProcessorNumber::default();
+        assert_eq!(
+            SetThreadIdealProcessorEx(-2, std::ptr::null(), &mut old_processor),
+            1
+        );
+        let mut allowed: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe {
+                libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut allowed)
+            },
+            0
+        );
+        if let Some(cpu) =
+            (0..usize::BITS as usize).find(|&cpu| unsafe { libc::CPU_ISSET(cpu, &allowed) })
+        {
+            let selected = 1usize << cpu;
+            let previous = SetThreadAffinityMask(-2, selected);
+            assert_ne!(previous, 0);
+            assert_eq!(SetThreadAffinityMask(-2, previous), selected);
+            assert_eq!(
+                unsafe {
+                    libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &allowed)
+                },
+                0
+            );
+        }
+
+        let handler = AddVectoredExceptionHandler(1, Some(ignore_vectored_exception));
+        assert!(!handler.is_null());
+        assert_eq!(RemoveVectoredExceptionHandler(handler), 1);
+        assert_eq!(RemoveVectoredExceptionHandler(handler), 0);
+        let mut stack = [std::ptr::null_mut(); 8];
+        let mut hash = 0;
+        assert!(RtlCaptureStackBackTrace(0, stack.len() as u32, stack.as_mut_ptr(), &mut hash) > 0);
+    }
 
     #[test]
     fn windows_thread_priorities_map_across_linux_nice_range() {
@@ -4270,5 +5635,55 @@ mod tests {
         assert_eq!(super::super::ucrt_linux::GetLastError(), 6);
         assert_eq!(ResumeThread(handle), u32::MAX);
         assert_eq!(super::super::ucrt_linux::GetLastError(), 6);
+    }
+
+    #[test]
+    fn remaining_exports_include_aliases_ordinals_and_subsystems() {
+        let module = module();
+        for required in [
+            "#1", "#2", "#6", "#7", "#9", "#10", "#11", "#13", "#16", "#17",
+            "#18", "#19", "#20", "#21", "#22", "#52", "#151",
+            "WinHttpQueryOption", "WinHttpCrackUrl",
+            "CertOpenSystemStoreW", "CertCloseStore", "CertFindChainInStore", "CertFreeCertificateChain",
+            "EventRegister", "EventSetInformation", "EventWriteTransfer", "EventUnregister",
+            "WerRegisterFile", "FileTimeToSystemTime", "SystemTimeToFileTime", "GetSystemTime",
+            "GetDateFormatEx", "GetTimeFormatEx", "lstrcmpW",
+            "SetNamedPipeHandleState", "WaitNamedPipeW",
+            "DeleteFileW", "FlushFileBuffers", "LocalFileTimeToFileTime", "RemoveDirectoryW", "MoveFileExW",
+            "GlobalFree", "SetFilePointer", "GetProcessId", "GetModuleHandleExW", "PropVariantClear",
+            "MFStartup", "MFShutdown", "MFCreateAttributes", "MFCreateMediaType",
+            "MFCreateSourceResolver", "MFGetSystemTime", "MFCreateSourceReaderFromMediaSource",
+        ] {
+            assert!(module.exports.iter().any(|export| export.name == required), "{required}");
+        }
+        for alias in [
+            "ws2_32.dll", "winhttp.dll", "crypt32.dll", "advapi32.dll", "mfplat.dll", "mfreadwrite.dll",
+            "api-ms-win-core-windowserrorreporting-l1-1-0.dll",
+            "api-ms-win-core-string-obsolete-l1-1-0.dll",
+            "api-ms-win-core-namedpipe-l1-1-0.dll",
+        ] {
+            assert!(module.dlls.iter().any(|dll| *dll == alias), "{alias}");
+        }
+    }
+
+    #[test]
+    fn winsock_and_time_helpers_have_linux_backed_behavior() {
+        assert_eq!(ntohs(htons(0x1234)), 0x1234);
+        assert_eq!(ntohl(htonl(0x12345678)), 0x12345678);
+        assert_ne!(inet_addr(b"127.0.0.1\0".as_ptr().cast()), u32::MAX);
+
+        let mut now = SystemTime::default();
+        GetSystemTime(&mut now);
+        assert!(now.year >= 2026);
+        let mut ft = FileTime { lo: 0, hi: 0 };
+        assert_eq!(SystemTimeToFileTime(&now, &mut ft), 1);
+        let mut round_trip = SystemTime::default();
+        assert_eq!(FileTimeToSystemTime(&ft, &mut round_trip), 1);
+        assert_eq!(round_trip.year, now.year);
+        assert_eq!(round_trip.month, now.month);
+        assert_eq!(round_trip.day, now.day);
+        let a = [b'A' as u16, 0];
+        let b = [b'B' as u16, 0];
+        assert_eq!(lstrcmpW(a.as_ptr(), b.as_ptr()), -1);
     }
 }

@@ -135,6 +135,8 @@ const _: () = assert!(size_of::<HeapDesc>() == 48);
 const _: () = assert!(size_of::<ResourceDesc>() == 56);
 
 const BUFFER: u32 = 1;
+const TEXTURE_1D: u32 = 2;
+const TEXTURE_2D: u32 = 3;
 const TEXTURE_3D: u32 = 4;
 
 /// Bytes per element and the element's width in texels (4 for block
@@ -324,11 +326,21 @@ pub(crate) fn target_format(format: u32) -> u32 {
 
 pub(crate) fn vulkan_image_format(format: u32) -> Option<ash::vk::Format> {
     Some(match format {
+        2 => ash::vk::Format::R32G32B32A32_SFLOAT,
+        3 => ash::vk::Format::R32G32B32A32_UINT,
+        4 => ash::vk::Format::R32G32B32A32_SINT,
+        16 => ash::vk::Format::R32G32_SFLOAT,
         28 => ash::vk::Format::R8G8B8A8_UNORM,
         29 => ash::vk::Format::R8G8B8A8_SRGB,
         87 => ash::vk::Format::B8G8R8A8_UNORM,
         91 => ash::vk::Format::B8G8R8A8_SRGB,
+        24 => ash::vk::Format::A2B10G10R10_UNORM_PACK32,
         10 => ash::vk::Format::R16G16B16A16_SFLOAT,
+        41 => ash::vk::Format::R32_SFLOAT,
+        42 => ash::vk::Format::R32_UINT,
+        43 => ash::vk::Format::R32_SINT,
+        49 => ash::vk::Format::R8G8_UNORM,
+        61 => ash::vk::Format::R8_UNORM,
         20 => ash::vk::Format::D32_SFLOAT_S8_UINT,
         40 => ash::vk::Format::D32_SFLOAT,
         45 => ash::vk::Format::D24_UNORM_S8_UINT,
@@ -2927,6 +2939,98 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
 }
 
 #[cfg(not(windows))]
+pub(crate) fn texture_formats(this: This) -> Option<(u32, Option<ash::vk::Format>)> {
+    if this.is_null() {
+        return None;
+    }
+    let resource = resource(this);
+    if resource.desc.dimension == BUFFER {
+        return None;
+    }
+    let vulkan_format = resource
+        .vulkan_image
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .as_ref()
+        .map(|image| image.format);
+    Some((resource.desc.format, vulkan_format))
+}
+
+#[cfg(not(windows))]
+static LAST_VULKAN_PRESENT_TARGET: std::sync::OnceLock<std::sync::Mutex<Option<usize>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(not(windows))]
+pub(crate) struct LastVulkanPresentTarget(This);
+
+#[cfg(not(windows))]
+impl LastVulkanPresentTarget {
+    pub(crate) fn this(&self) -> This {
+        self.0
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for LastVulkanPresentTarget {
+    fn drop(&mut self) {
+        object::release_interface(self.0);
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn note_vulkan_present_target(this: This) {
+    if this.is_null() {
+        return;
+    }
+    object::add_ref(this);
+    let replaced = LAST_VULKAN_PRESENT_TARGET
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .replace(this as usize);
+    if let Some(replaced) = replaced {
+        object::release_interface(replaced as This);
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn take_vulkan_present_target() -> Option<LastVulkanPresentTarget> {
+    LAST_VULKAN_PRESENT_TARGET
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+        .map(|this| LastVulkanPresentTarget(this as This))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn has_vulkan_image(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    resource(this)
+        .vulkan_image
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .is_some()
+}
+
+#[cfg(not(windows))]
+pub(crate) fn has_presentable_vulkan_image(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    resource(this)
+        .vulkan_image
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .as_ref()
+        .is_some_and(|image| {
+            image.is_color_image() && image.layout != ash::vk::ImageLayout::UNDEFINED
+        })
+}
+
+#[cfg(not(windows))]
 pub(crate) fn with_vulkan_image<R>(
     this: This,
     f: impl FnOnce(
@@ -2942,17 +3046,50 @@ pub(crate) fn with_vulkan_image<R>(
         return Ok(None);
     }
     anyhow::ensure!(
-        resource.desc.dimension == 3
-            && resource.desc.depth_or_array_size == 1
-            && resource.desc.mip_levels <= 1
+        matches!(
+            resource.desc.dimension,
+            TEXTURE_1D | TEXTURE_2D | TEXTURE_3D
+        ) && resource.desc.mip_levels <= 1
             && resource.desc.sample_count <= 1,
-        "Vulkan render targets currently require single-sample, single-mip 2D textures"
+        "Vulkan images currently require single-sample, single-mip 1D, 2D, or 3D textures"
     );
     anyhow::ensure!(
         resource.desc.width <= u64::from(u32::MAX),
-        "Vulkan render-target width exceeds u32"
+        "Vulkan image width exceeds u32"
     );
     let width = resource.desc.width as u32;
+    let (height, depth, array_layers, image_type, view_type) = match resource.desc.dimension {
+        TEXTURE_1D => (
+            1,
+            1,
+            u32::from(resource.desc.depth_or_array_size).max(1),
+            ash::vk::ImageType::TYPE_1D,
+            if resource.desc.depth_or_array_size > 1 {
+                ash::vk::ImageViewType::TYPE_1D_ARRAY
+            } else {
+                ash::vk::ImageViewType::TYPE_1D
+            },
+        ),
+        TEXTURE_2D => (
+            resource.desc.height,
+            1,
+            u32::from(resource.desc.depth_or_array_size).max(1),
+            ash::vk::ImageType::TYPE_2D,
+            if resource.desc.depth_or_array_size > 1 {
+                ash::vk::ImageViewType::TYPE_2D_ARRAY
+            } else {
+                ash::vk::ImageViewType::TYPE_2D
+            },
+        ),
+        TEXTURE_3D => (
+            resource.desc.height,
+            u32::from(resource.desc.depth_or_array_size).max(1),
+            1,
+            ash::vk::ImageType::TYPE_3D,
+            ash::vk::ImageViewType::TYPE_3D,
+        ),
+        _ => unreachable!("texture dimension checked above"),
+    };
     let dxgi_format = target_format(pc_format(resource.desc.format));
     let format = vulkan_image_format(dxgi_format)
         .ok_or_else(|| anyhow::anyhow!("unsupported Vulkan render-target format {dxgi_format}"))?;
@@ -2962,10 +3099,14 @@ pub(crate) fn with_vulkan_image<R>(
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     if image.is_none() {
-        *image = Some(crate::vulkan::image::VulkanImage::new(
+        *image = Some(crate::vulkan::image::VulkanImage::new_texture(
             context,
             width,
-            resource.desc.height,
+            height,
+            depth,
+            array_layers,
+            image_type,
+            view_type,
             format,
         )?);
     }
@@ -2975,6 +3116,7 @@ pub(crate) fn with_vulkan_image<R>(
 #[cfg(not(windows))]
 pub(crate) fn readback_vulkan_texture(this: This) -> anyhow::Result<Option<Vec<u8>>> {
     if this.is_null() {
+        crate::vulkan::present::warn_present_skip("cannot read back a null present resource");
         return Ok(None);
     }
     let resource = resource(this);
@@ -2983,16 +3125,30 @@ pub(crate) fn readback_vulkan_texture(this: This) -> anyhow::Result<Option<Vec<u
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let Some(image) = image.as_mut() else {
+        crate::vulkan::present::warn_present_skip(
+            "present resource has no Vulkan image to read back",
+        );
         return Ok(None);
     };
+    if image.layout == ash::vk::ImageLayout::UNDEFINED {
+        crate::vulkan::present::warn_present_skip(
+            "cannot read back a Vulkan image whose layout is UNDEFINED",
+        );
+        return Ok(None);
+    }
     let context = crate::vulkan::context()?;
     image.readback_rgba(context).map(Some)
 }
 
 #[cfg(not(windows))]
-pub(crate) fn present_vulkan_texture(this: This) -> anyhow::Result<bool> {
+pub(crate) fn present_vulkan_texture(
+    this: This,
+) -> anyhow::Result<crate::vulkan::present::DirectPresentResult> {
+    use crate::vulkan::present::DirectPresentResult;
+
     if this.is_null() {
-        return Ok(false);
+        crate::vulkan::present::warn_present_skip("present resource is null");
+        return Ok(DirectPresentResult::NotCopied);
     }
     let resource = resource(this);
     let mut image = resource
@@ -3000,8 +3156,21 @@ pub(crate) fn present_vulkan_texture(this: This) -> anyhow::Result<bool> {
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let Some(image) = image.as_mut() else {
-        return Ok(false);
+        crate::vulkan::present::warn_present_skip("present resource has no Vulkan image");
+        return Ok(DirectPresentResult::NotCopied);
     };
+    if !image.is_color_image() {
+        crate::vulkan::present::warn_present_skip(format!(
+            "present resource Vulkan image has non-color format {:?}",
+            image.format
+        ));
+        return Ok(DirectPresentResult::NotCopied);
+    }
+    if image.layout == ash::vk::ImageLayout::UNDEFINED {
+        crate::vulkan::present::warn_present_skip(
+            "present resource Vulkan image has layout UNDEFINED",
+        );
+    }
     let result = crate::vulkan::present::present_vulkan_image(
         image.image,
         image.layout,
@@ -3012,7 +3181,7 @@ pub(crate) fn present_vulkan_texture(this: This) -> anyhow::Result<bool> {
     if result != crate::vulkan::present::DirectPresentResult::NotCopied {
         image.layout = ash::vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
     }
-    Ok(result == crate::vulkan::present::DirectPresentResult::Presented)
+    Ok(result)
 }
 
 /// A buffer's host memory and size; `None` for textures.
@@ -3607,10 +3776,53 @@ extern "win64" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mu
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a pointer.
         unsafe { out.write(resource(this).data()) };
+        #[cfg(not(windows))]
+        mapped_buffer_diagnostic(this, "Map");
     }
     S_OK
 }
-extern "win64" fn unmap(_: This, _sub: u32, _written: *const c_void) {}
+extern "win64" fn unmap(this: This, _sub: u32, _written: *const c_void) {
+    #[cfg(not(windows))]
+    mapped_buffer_diagnostic(this, "Unmap");
+}
+
+#[cfg(not(windows))]
+fn mapped_buffer_diagnostic(this: This, operation: &'static str) {
+    let resource = resource(this);
+    const LARGE_BUFFER_BYTES: u64 = 16 * 1024 * 1024;
+    if resource.desc.dimension != BUFFER
+        || !matches!(resource.desc.width, 96 | LARGE_BUFFER_BYTES)
+    {
+        return;
+    }
+    static REPORTED: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+    if REPORTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 16 {
+        return;
+    }
+    let pointer = resource.data();
+    let mut first_bytes = vec![0u8; 64];
+    let local = libc::iovec {
+        iov_base: first_bytes.as_mut_ptr().cast(),
+        iov_len: first_bytes.len(),
+    };
+    let remote = libc::iovec {
+        iov_base: pointer.cast(),
+        iov_len: first_bytes.len(),
+    };
+    // SAFETY: process_vm_readv reports inaccessible resource memory as an error.
+    let read = unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) };
+    tracing::info!(
+        operation,
+        resource = ?this,
+        pointer = ?pointer,
+        resource_bytes = resource.desc.width,
+        first_bytes = ?(read == first_bytes.len() as isize).then_some(first_bytes),
+        read_bytes = read,
+        read_error = ?(read < 0).then(std::io::Error::last_os_error),
+        "mapped GPU buffer CPU snapshot"
+    );
+}
 extern "win64" fn resource_desc(this: This, out: *mut ResourceDesc) {
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a description.
@@ -3796,6 +4008,32 @@ mod tests {
                 Some(vulkan),
                 "DXGI format {dxgi}"
             );
+        }
+    }
+
+    #[test]
+    fn maps_dxgi_r10g10b10a2_to_vulkan() {
+        assert_eq!(
+            vulkan_image_format(24),
+            Some(ash::vk::Format::A2B10G10R10_UNORM_PACK32)
+        );
+    }
+
+    #[test]
+    fn maps_dxgi_float_integer_and_unorm_storage_formats() {
+        let mappings = [
+            (2, ash::vk::Format::R32G32B32A32_SFLOAT),
+            (3, ash::vk::Format::R32G32B32A32_UINT),
+            (4, ash::vk::Format::R32G32B32A32_SINT),
+            (16, ash::vk::Format::R32G32_SFLOAT),
+            (41, ash::vk::Format::R32_SFLOAT),
+            (42, ash::vk::Format::R32_UINT),
+            (43, ash::vk::Format::R32_SINT),
+            (49, ash::vk::Format::R8G8_UNORM),
+            (61, ash::vk::Format::R8_UNORM),
+        ];
+        for (dxgi, vulkan) in mappings {
+            assert_eq!(vulkan_image_format(dxgi), Some(vulkan), "DXGI format {dxgi}");
         }
     }
 

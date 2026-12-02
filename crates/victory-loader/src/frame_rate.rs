@@ -180,39 +180,19 @@ pub enum Patched {
 ///
 /// # Safety
 /// The image stays mapped and no thread runs its code yet.
-#[cfg(windows)]
 pub unsafe fn apply(base: usize, size: usize, rate: u32, sites: &[Site]) -> Vec<Patched> {
-    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     sites
         .iter()
         .map(|site| {
             let code = replacement(site.kind, rate);
-            let len = code.len();
-            let done = (|| {
-                if site.bytes.len() < len || site.at.checked_add(site.bytes.len()).is_none_or(|end| end > size) {
-                    return Patched::Failed("outside the image");
-                }
-                let at = base + site.at;
-                // SAFETY: inside the mapped image (checked above).
-                let there = unsafe { std::slice::from_raw_parts(at as *const u8, site.bytes.len()) };
-                if there != site.bytes {
-                    return Patched::Differs;
-                }
-                let mut old = 0;
-                // SAFETY: the load's bytes, made writable for this and put
-                // back; nothing runs them yet.
-                unsafe {
-                    if VirtualProtect(at as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-                        return Patched::Failed("Windows would not make it writable");
-                    }
-                    std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, len);
-                    VirtualProtect(at as *const _, len, old, &mut old);
-                    FlushInstructionCache(GetCurrentProcess(), at as *const _, len);
-                }
-                Patched::Done
-            })();
+            let title_site = crate::resolution::Site {
+                at: site.at,
+                what: "frame rate",
+                bytes: site.bytes,
+            };
+            // SAFETY: the caller keeps the image mapped and no title thread
+            // is running it yet.
+            let done = unsafe { crate::resolution::write(base, size, &title_site, &code) };
             let offset = format_args!("{:#x}", site.at);
             match done {
                 Patched::Done => tracing::info!(site = %offset, kind = ?site.kind, rate, "frame rate: the title's read of its frame rate setting patched (VICTORY_FRAME_INTERVAL_MS)"),
@@ -290,6 +270,38 @@ mod tests {
         assert_eq!(code.len() + usize::from(code[6]), 20, "the jump lands on the vcvtsi2ss");
         assert_eq!(replacement(Kind::Load, 60), [0xb8, 60, 0, 0, 0, 0x90]);
         assert_eq!(replacement(Kind::SimRate, 0)[1..5], 1000u32.to_le_bytes());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn linux_sites_take_the_rate() {
+        let length = 0x1000;
+        let mapping = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                length,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(mapping, libc::MAP_FAILED);
+        let base = mapping as usize;
+        let expected = SITES[0].bytes;
+        unsafe {
+            std::ptr::copy_nonoverlapping(expected.as_ptr(), (base + 0x100) as *mut u8, expected.len());
+        }
+        let site = Site {
+            at: 0x100,
+            kind: Kind::Load,
+            bytes: expected,
+        };
+        assert_eq!(unsafe { apply(base, length, 60, &[site]) }, [Patched::Done]);
+        let patched = unsafe { std::slice::from_raw_parts((base + 0x100) as *const u8, expected.len()) };
+        assert_eq!(&patched[..6], &replacement(Kind::Load, 60));
+        assert_eq!(&patched[6..], &expected[6..]);
+        unsafe { libc::munmap(mapping, length) };
     }
 
     #[cfg(windows)]

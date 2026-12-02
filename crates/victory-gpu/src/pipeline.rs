@@ -148,11 +148,211 @@ pub(crate) struct Shader {
 #[cfg(not(windows))]
 impl Shader {
     pub(crate) fn spirv(&self) -> Option<&victory_shader::emit::spirv::SpirvShader> {
-        self.spirv.get_or_init(|| match crate::spirv_cache::spirv_shader(&self.container) {
-            Ok(spv) => Some(spv),
-            Err(e) => { tracing::debug!(stage = self.stage, hash = %self.hash, error = %e, "SPIR-V translation skipped"); None }
-        }).as_ref()
+        self.spirv
+            .get_or_init(|| match crate::spirv_cache::spirv_shader(&self.container) {
+                Ok(spv) => {
+                    if !spv.fallback_instructions.is_empty() {
+                        let native = native_shader_diagnostics(&self.container, self.stage);
+                        tracing::warn!(
+                            stage = self.stage,
+                            hash = %self.hash,
+                            fallback_instructions = ?spv.fallback_instructions,
+                            native_programs = ?native,
+                            "SPIR-V shader has fallback instructions or unresolved values"
+                        );
+                    }
+                    Some(spv)
+                }
+                Err(e) => {
+                    let prefix = self
+                        .container
+                        .iter()
+                        .take(128)
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>();
+                    tracing::warn!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        size = self.container.len(),
+                        prefix = %prefix,
+                        error = %e,
+                        "SPIR-V translation skipped"
+                    );
+                    None
+                }
+            })
+            .as_ref()
     }
+}
+
+#[cfg(not(windows))]
+fn native_shader_diagnostics(
+    container: &[u8],
+    stage: &str,
+) -> Option<Vec<(victory_shader::HwStage, String, Vec<String>)>> {
+    use victory_shader::{Container, FourCC};
+
+    let programs = if container.starts_with(b"FSPX") {
+        victory_shader::native_programs(container).ok()?
+    } else {
+        let container = Container::parse(container).ok()?;
+        let part = container.part(FourCC::DXIL).or(container.part(FourCC::ACCC))?;
+        victory_shader::native_programs(part.data).ok()?
+    };
+    let stage = match stage {
+        "vertex" => victory_shader::HwStage::Vs,
+        "pixel" => victory_shader::HwStage::Ps,
+        "compute" => victory_shader::HwStage::Cs,
+        _ => return None,
+    };
+    Some(
+        programs
+            .into_iter()
+            .filter(|program| program.stage == stage)
+            .map(|program| {
+                let words = program
+                    .code
+                    .chunks_exact(4)
+                    .take(16)
+                    .map(|word| {
+                        format!(
+                            "{:#010x}",
+                            u32::from_le_bytes(word.try_into().expect("4-byte chunk"))
+                        )
+                    })
+                    .collect();
+                let metadata = match victory_shader::spill::build(&program) {
+                    Ok(ir) => {
+                        let raised = victory_shader::io::raise(&ir, &program);
+                        let export_defs = raised.as_ref().map(|io| {
+                            io.exports
+                                .iter()
+                                .map(|export| {
+                                    (
+                                        export.target,
+                                        export.values.map(|value| {
+                                            value.map(|value| {
+                                                let instruction = ir
+                                                    .blocks
+                                                    .iter()
+                                                    .flat_map(|block| &block.insts)
+                                                    .find(|inst| {
+                                                        inst.writes
+                                                            .iter()
+                                                            .any(|&(_, written)| written == value)
+                                                    })
+                                                    .map(|inst| {
+                                                        format!(
+                                                            "inst offset={:#x} name={} fields={:?}",
+                                                            inst.machine.offset,
+                                                            inst.name(),
+                                                            inst.fields
+                                                        )
+                                                    });
+                                                let definition = instruction.or_else(|| {
+                                                    ir.blocks.iter().enumerate().find_map(
+                                                        |(block_index, block)| {
+                                                            block.phis.iter().find_map(|phi| {
+                                                                (phi.value == value).then(|| {
+                                                                    format!(
+                                                                        "phi block={block_index} offset={:#x} reg={:?} args={:?}",
+                                                                        block.offset,
+                                                                        phi.reg,
+                                                                        phi.args
+                                                                    )
+                                                                })
+                                                            })
+                                                        },
+                                                    )
+                                                });
+                                                (value, definition)
+                                            })
+                                        }),
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                        });
+                        let blocks = ir
+                            .blocks
+                            .iter()
+                            .map(|block| {
+                                (
+                                    block.offset,
+                                    &block.preds,
+                                    &block.phis,
+                                    block.exit,
+                                    block
+                                        .insts
+                                        .iter()
+                                        .map(|inst| {
+                                            (
+                                                inst.machine.offset,
+                                                inst.name(),
+                                                &inst.fields,
+                                                &inst.reads,
+                                                &inst.writes,
+                                            )
+                                        })
+                                        .collect::<Vec<_>>(),
+                                )
+                            })
+                            .collect::<Vec<_>>();
+                        let input_uses = ir
+                            .inputs
+                            .iter()
+                            .map(|(register, value)| {
+                                let uses: Vec<_> = ir
+                                    .blocks
+                                    .iter()
+                                    .flat_map(|block| &block.insts)
+                                    .filter(|inst| {
+                                        inst.reads.iter().any(|&(_, read)| read == *value)
+                                    })
+                                    .map(|inst| {
+                                        (
+                                            inst.machine.offset,
+                                            inst.name(),
+                                            format!("{:?}", inst.fields),
+                                        )
+                                    })
+                                    .collect();
+                                (*register, *value, uses)
+                            })
+                            .collect::<Vec<_>>();
+                        if program.stage == victory_shader::HwStage::Cs {
+                            let input_uses = ir
+                                .inputs
+                                .iter()
+                                .map(|(register, value)| {
+                                    let uses: Vec<_> = ir
+                                        .blocks
+                                        .iter()
+                                        .flat_map(|block| &block.insts)
+                                        .filter(|inst| {
+                                            inst.reads.iter().any(|&(_, read)| read == *value)
+                                        })
+                                        .map(|inst| (inst.machine.offset, inst.name()))
+                                        .collect();
+                                    (*register, *value, uses)
+                                })
+                                .collect::<Vec<_>>();
+                            format!(
+                                "stage_io={:?} root_layout={:?} ir_inputs={:?} ir_input_uses={input_uses:?}",
+                                program.io, program.layout, ir.inputs
+                            )
+                        } else {
+                            format!(
+                                "stage_io={:?} root_layout={:?} ir_inputs={:?} blocks={blocks:?} ir_input_uses={input_uses:?} raised_io={raised:?} export_defs={export_defs:?}",
+                                program.io, program.layout, ir.inputs
+                            )
+                        }
+                    }
+                    Err(error) => format!("IR build error: {error}"),
+                };
+                (program.stage, metadata, words)
+            })
+            .collect(),
+    )
 }
 
 impl std::fmt::Debug for Shader {
@@ -581,21 +781,31 @@ pub(crate) fn bound(this: This) {
             .iter()
             .find(|s| s.stage == "compute")
             .and_then(|s| s.spirv());
-        if let (Some(vs), Some(ps)) = (vs, ps)
-            && let Ok(gp) = vk.create_graphics_pipeline(
+        if let (Some(vs), Some(ps)) = (vs, ps) {
+            match vk.create_graphics_pipeline(
                 &vs.words,
                 &ps.words,
                 ash::vk::Format::R8G8B8A8_UNORM,
                 0,
-            )
-        {
-            tracing::info!(pipeline = ?this, "compiled Xbox VS+PS to Vulkan graphics pipeline");
-            vk.destroy_graphics_pipeline(gp);
-        } else if let Some(cs) = cs
-            && let Ok(cp) = vk.create_compute_pipeline(&cs.words, cs.storage_buffers)
-        {
-            tracing::info!(pipeline = ?this, "compiled Xbox CS to Vulkan compute pipeline");
-            vk.destroy_compute_pipeline(cp);
+            ) {
+                Ok(gp) => {
+                    tracing::info!(pipeline = ?this, "compiled Xbox VS+PS to Vulkan graphics pipeline");
+                    vk.destroy_graphics_pipeline(gp);
+                }
+                Err(error) => {
+                    tracing::warn!(pipeline = ?this, ?error, "Vulkan graphics pipeline creation failed")
+                }
+            }
+        } else if let Some(cs) = cs {
+            match vk.create_compute_pipeline(&cs.words, cs.storage_buffers) {
+                Ok(cp) => {
+                    tracing::info!(pipeline = ?this, "compiled Xbox CS to Vulkan compute pipeline");
+                    vk.destroy_compute_pipeline(cp);
+                }
+                Err(error) => {
+                    tracing::warn!(pipeline = ?this, ?error, "Vulkan compute pipeline creation failed")
+                }
+            }
         }
     }
 }
@@ -625,6 +835,30 @@ pub(crate) fn vulkan_shaders(
 }
 
 #[cfg(not(windows))]
+pub(crate) fn vulkan_shader_hashes(this: This) -> Option<(String, String)> {
+    if this.is_null() {
+        return None;
+    }
+    let shaders = &pipeline(this).shaders;
+    let vertex = shaders.iter().find(|shader| shader.stage == "vertex")?;
+    let pixel = shaders.iter().find(|shader| shader.stage == "pixel")?;
+    Some((vertex.hash.clone(), pixel.hash.clone()))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn vulkan_shader_metadata(this: This) -> Option<(String, String)> {
+    if this.is_null() {
+        return None;
+    }
+    let shaders = &pipeline(this).shaders;
+    let metadata = |stage: &str| {
+        let shader = shaders.iter().find(|shader| shader.stage == stage)?;
+        native_shader_diagnostics(&shader.container, stage).map(|diagnostics| format!("{diagnostics:?}"))
+    };
+    Some((metadata("vertex")?, metadata("pixel")?))
+}
+
+#[cfg(not(windows))]
 pub(crate) fn vulkan_input_layout(this: This) -> Option<Vec<InputElement>> {
     (!this.is_null()).then(|| pipeline(this).input_layout.clone())
 }
@@ -649,6 +883,18 @@ pub(crate) fn vulkan_compute_shader(
         .find(|shader| shader.stage == "compute")?
         .spirv()?;
     Some(shader.clone())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn vulkan_compute_shader_hash(this: This) -> Option<String> {
+    if this.is_null() {
+        return None;
+    }
+    pipeline(this)
+        .shaders
+        .iter()
+        .find(|shader| shader.stage == "compute")
+        .map(|shader| shader.hash.clone())
 }
 
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
@@ -863,6 +1109,22 @@ pub(crate) extern "win64" fn create_compute(
         Vec::new(),
         #[cfg(not(windows))]
         crate::root::RootRef::retain(desc.root),
+        iid,
+        out,
+    )
+}
+
+#[cfg(not(windows))]
+pub(crate) fn create_compute_fspx(
+    root: This,
+    code: &[u8],
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    hand_out(
+        vec![shader("compute", code)],
+        Vec::new(),
+        crate::root::RootRef::retain(root),
         iid,
         out,
     )

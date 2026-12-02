@@ -169,6 +169,7 @@ struct VkIndexBuffer {
 struct VkVertexBuffer {
     resource: VkResource,
     slot: u32,
+    address: u64,
     offset: u64,
     size: u32,
     stride: u32,
@@ -1634,7 +1635,7 @@ extern "win64" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: 
         });
     }
     #[cfg(not(windows))]
-    let _ = (this, dst, src, len);
+    state::copy_memory(this, dst, src, len);
 }
 
 /// `DriverHintX(feature, value)`: no hints for the host.
@@ -2130,6 +2131,11 @@ pub(crate) mod state {
             src_offset: u64,
             len: u64,
         },
+        CopyMemory {
+            dst: u64,
+            src: u64,
+            len: u64,
+        },
     }
     impl Default for VkListState {
         fn default() -> Self {
@@ -2200,11 +2206,14 @@ pub(crate) mod state {
     ) {
         let target = state.render_targets[0];
         let Some(record) = crate::descriptor::rtv_record(target) else {
-            tracing::warn!("dropping Vulkan draw without a valid RTV descriptor");
+            super::record_skipped_vulkan_draw(
+                "missing or invalid render-target descriptor",
+                Some(format!("{target:#x}")),
+            );
             return;
         };
         if state.pipeline.is_null() {
-            tracing::warn!("dropping Vulkan draw without a pipeline state");
+            super::record_skipped_vulkan_draw("missing graphics pipeline state", None);
             return;
         }
         let index_buffer = match index_buffer {
@@ -2212,9 +2221,9 @@ pub(crate) mod state {
                 let Some((resource, offset)) =
                     crate::resource::buffer_at_address(view.location, u64::from(view.size))
                 else {
-                    tracing::warn!(
-                        address = format_args!("{:#x}", view.location),
-                        "dropping indexed Vulkan draw with an unmapped index buffer"
+                    super::record_skipped_vulkan_draw(
+                        "unmapped index buffer",
+                        Some(format!("{:#x}", view.location)),
                     );
                     return;
                 };
@@ -2233,32 +2242,32 @@ pub(crate) mod state {
         let mut vertex_buffers = Vec::with_capacity(slots.len());
         for slot in slots {
             let Some(view) = state.vertex_buffers.get(slot as usize).copied().flatten() else {
-                tracing::warn!(
-                    slot,
-                    "dropping Vulkan draw without a required vertex buffer"
+                super::record_skipped_vulkan_draw(
+                    "missing required vertex buffer",
+                    Some(format!("slot {slot}")),
                 );
                 return;
             };
             if view.size == 0 || view.stride == 0 {
-                tracing::warn!(
-                    slot,
-                    "dropping Vulkan draw with an empty vertex-buffer view"
+                super::record_skipped_vulkan_draw(
+                    "empty vertex-buffer view",
+                    Some(format!("slot {slot}")),
                 );
                 return;
             }
             let Some((resource, offset)) =
                 crate::resource::buffer_at_address(view.location, u64::from(view.size))
             else {
-                tracing::warn!(
-                    slot,
-                    address = format_args!("{:#x}", view.location),
-                    "dropping Vulkan draw with an unmapped vertex buffer"
+                super::record_skipped_vulkan_draw(
+                    "unmapped vertex buffer",
+                    Some(format!("slot {slot}, address {:#x}", view.location)),
                 );
                 return;
             };
             vertex_buffers.push(super::VkVertexBuffer {
                 resource: super::VkResource::retain(resource),
                 slot,
+                address: view.location,
                 offset,
                 size: view.size,
                 stride: view.stride,
@@ -2270,7 +2279,10 @@ pub(crate) mod state {
         ) {
             Ok(constants) => constants,
             Err(error) => {
-                tracing::error!(%error, "cannot pack D3D12 graphics root constants");
+                super::record_skipped_vulkan_draw(
+                    "graphics root-constant packing failed",
+                    Some(format!("{error:#}")),
+                );
                 return;
             }
         };
@@ -2362,6 +2374,25 @@ pub(crate) mod state {
                 src_offset,
                 len,
             });
+        });
+    }
+    pub(super) fn copy_memory(this: This, dst: u64, src: u64, len: u64) {
+        if this.is_null() || len == 0 {
+            return;
+        }
+        static REPORTED: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        if REPORTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+            tracing::info!(
+                dst = format_args!("{dst:#x}"),
+                src = format_args!("{src:#x}"),
+                len,
+                frame = crate::queue::upcoming_frame(),
+                "recorded GDK CopyMemoryToMemoryX"
+            );
+        }
+        with_vk(this, |state| {
+            state.commands.push(VkCommand::CopyMemory { dst, src, len });
         });
     }
     fn items<'a, T>(items: *const T, count: u32) -> &'a [T] {
@@ -2648,6 +2679,71 @@ fn cpu_copy_plans(plans: &[VkCopyPlan]) {
 }
 
 #[cfg(not(windows))]
+const UNTRANSLATABLE_GRAPHICS_PIPELINE: &str =
+    "pipeline does not have translatable VS and PS";
+
+#[cfg(not(windows))]
+fn is_untranslatable_graphics_pipeline(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.to_string() == UNTRANSLATABLE_GRAPHICS_PIPELINE)
+}
+
+#[cfg(not(windows))]
+fn is_non_fatal_vk_command_error(error: &anyhow::Error) -> bool {
+    is_untranslatable_graphics_pipeline(error)
+        || error.chain().any(|cause| {
+            let message = cause.to_string().to_ascii_lowercase();
+            message.contains("translatable compute shader")
+                || message.contains("descriptor")
+                || message.contains("root slot")
+                || message.contains("root signature")
+                || message.contains("root-signature")
+                || message.contains("root constant")
+                || message.contains("unsupported d3d12")
+                || message.contains("unmapped d3d12 buffer address")
+        })
+}
+
+#[cfg(not(windows))]
+const MAX_SKIPPED_VK_COMMAND_WARNINGS: usize = 32;
+
+#[cfg(not(windows))]
+fn remember_skipped_vk_command(
+    warned: &mut std::collections::HashSet<(String, String)>,
+    command: &str,
+    message: &str,
+) -> bool {
+    let key = (command.to_owned(), message.to_owned());
+    if warned.contains(&key) || warned.len() >= MAX_SKIPPED_VK_COMMAND_WARNINGS {
+        return false;
+    }
+    warned.insert(key)
+}
+
+#[cfg(not(windows))]
+fn warn_skipped_vk_command(command: &'static str, error: &anyhow::Error) {
+    static WARNED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+    > = std::sync::OnceLock::new();
+    let message = error.to_string();
+    let should_log = {
+        let mut warned = WARNED
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        remember_skipped_vk_command(&mut warned, command, &message)
+    };
+    if should_log {
+        tracing::warn!(
+            command,
+            error = %message,
+            "skipping Vulkan command after a non-fatal translation or binding error"
+        )
+    }
+}
+
+#[cfg(not(windows))]
 fn run_vk_copy_plans(plans: &[VkCopyPlan]) -> anyhow::Result<bool> {
     use anyhow::Context;
     use ash::vk;
@@ -2764,6 +2860,92 @@ fn run_vk_copy_plans(plans: &[VkCopyPlan]) -> anyhow::Result<bool> {
     Ok(true)
 }
 
+#[cfg(not(windows))]
+fn copy_process_memory(dst: u64, src: u64, len: u64) -> anyhow::Result<()> {
+    use anyhow::Context;
+
+    anyhow::ensure!(len == 0 || (dst != 0 && src != 0), "null GDK memory-copy address");
+    if len == 0 || dst == src {
+        return Ok(());
+    }
+
+    let dst = usize::try_from(dst).map_err(|_| anyhow::anyhow!("destination address is too large"))?;
+    let src = usize::try_from(src).map_err(|_| anyhow::anyhow!("source address is too large"))?;
+    let len = usize::try_from(len).map_err(|_| anyhow::anyhow!("copy length is too large"))?;
+    let src_end = src
+        .checked_add(len)
+        .ok_or_else(|| anyhow::anyhow!("source range overflow"))?;
+    dst.checked_add(len)
+        .ok_or_else(|| anyhow::anyhow!("destination range overflow"))?;
+    let backwards = dst > src && dst < src_end;
+    let mut scratch = vec![0u8; len.min(64 * 1024)];
+    let mut done = 0usize;
+
+    while done < len {
+        let chunk = scratch.len().min(len - done);
+        let offset = if backwards { len - done - chunk } else { done };
+        let source = src
+            .checked_add(offset)
+            .ok_or_else(|| anyhow::anyhow!("source address overflow"))?;
+        let destination = dst
+            .checked_add(offset)
+            .ok_or_else(|| anyhow::anyhow!("destination address overflow"))?;
+        let mut read = 0usize;
+        while read < chunk {
+            let local = libc::iovec {
+                // SAFETY: `read` is within the owned scratch buffer.
+                iov_base: unsafe { scratch.as_mut_ptr().add(read) }.cast(),
+                iov_len: chunk - read,
+            };
+            let remote = libc::iovec {
+                iov_base: source
+                    .checked_add(read)
+                    .ok_or_else(|| anyhow::anyhow!("source address overflow"))?
+                    as *mut libc::c_void,
+                iov_len: chunk - read,
+            };
+            // SAFETY: process_vm_readv validates the remote range without
+            // dereferencing an invalid title address in this process.
+            let copied = unsafe {
+                libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0)
+            };
+            if copied <= 0 {
+                return Err(std::io::Error::last_os_error())
+                    .context("reading GDK CopyMemoryToMemoryX source");
+            }
+            read += copied as usize;
+        }
+
+        let mut written = 0usize;
+        while written < chunk {
+            let local = libc::iovec {
+                // SAFETY: `written` is within the owned scratch buffer.
+                iov_base: unsafe { scratch.as_mut_ptr().add(written) }.cast(),
+                iov_len: chunk - written,
+            };
+            let remote = libc::iovec {
+                iov_base: destination
+                    .checked_add(written)
+                    .ok_or_else(|| anyhow::anyhow!("destination address overflow"))?
+                    as *mut libc::c_void,
+                iov_len: chunk - written,
+            };
+            // SAFETY: process_vm_writev validates the remote range and copies
+            // from the owned scratch buffer.
+            let copied = unsafe {
+                libc::process_vm_writev(libc::getpid(), &local, 1, &remote, 1, 0)
+            };
+            if copied <= 0 {
+                return Err(std::io::Error::last_os_error())
+                    .context("writing GDK CopyMemoryToMemoryX destination");
+            }
+            written += copied as usize;
+        }
+        done += chunk;
+    }
+    Ok(())
+}
+
 /// Takes each list's recorded Vulkan-compatible work and submits it in
 /// queue order. `run_one_shot` waits for the Vulkan fence before returning,
 /// so a following D3D12 queue signal reflects GPU completion.
@@ -2868,8 +3050,23 @@ pub(crate) fn execute_vk(lists: &[This]) -> bool {
                         root,
                         views,
                     ) {
-                        Ok(()) => submitted = true,
+                        Ok(()) => {
+                            submitted = true;
+                            crate::queue::host_drew();
+                        }
+                        Err(error) if is_non_fatal_vk_command_error(&error) => {
+                            record_skipped_vulkan_draw(
+                                "Vulkan draw execution failed",
+                                Some(format!("{error:#}")),
+                            );
+                            warn_skipped_vk_command("draw", &error);
+                            continue;
+                        }
                         Err(error) => {
+                            record_skipped_vulkan_draw(
+                                "fatal Vulkan draw execution failure",
+                                Some(format!("{error:#}")),
+                            );
                             tracing::error!(%error, "recorded Vulkan draw failed");
                             return false;
                         }
@@ -2888,11 +3085,43 @@ pub(crate) fn execute_vk(lists: &[This]) -> bool {
                     }
                     plans.clear();
                     match run_vk_dispatch(pipeline.0, groups, push_constants, root, views) {
-                        Ok(()) => submitted = true,
+                        Ok(()) => {
+                            submitted = true;
+                            crate::queue::host_dispatched();
+                        }
+                        Err(error) if is_non_fatal_vk_command_error(&error) => {
+                            warn_skipped_vk_command("dispatch", &error);
+                            continue;
+                        }
                         Err(error) => {
                             tracing::error!(%error, "recorded Vulkan compute dispatch failed");
                             return false;
                         }
+                    }
+                }
+                state::VkCommand::CopyMemory { dst, src, len } => {
+                    if let Err(error) = run_vk_copy_plans(&plans) {
+                        tracing::error!(%error, "recorded Vulkan command-list work failed");
+                        return false;
+                    }
+                    plans.clear();
+                    if crate::queue::upcoming_frame() == 16 {
+                        tracing::info!(
+                            dst = format_args!("{dst:#x}"),
+                            src = format_args!("{src:#x}"),
+                            len,
+                            "executing GDK CopyMemoryToMemoryX"
+                        );
+                    }
+                    if let Err(error) = copy_process_memory(dst, src, len) {
+                        tracing::error!(
+                            %error,
+                            dst = format_args!("{dst:#x}"),
+                            src = format_args!("{src:#x}"),
+                            len,
+                            "GDK CopyMemoryToMemoryX failed"
+                        );
+                        return false;
                     }
                 }
                 state::VkCommand::CopyBuffer {
@@ -2909,6 +3138,37 @@ pub(crate) fn execute_vk(lists: &[This]) -> bool {
                         tracing::warn!("recorded buffer copy references a non-buffer resource");
                         continue;
                     };
+                    if crate::queue::upcoming_frame() == 16 && dst_offset < 96 && len > 0 {
+                        let sample_len = len.min(64) as usize;
+                        // SAFETY: the copy ranges were validated when recorded.
+                        let src_bytes = unsafe {
+                            std::slice::from_raw_parts(
+                                src_ptr.add(src_offset as usize),
+                                sample_len,
+                            )
+                            .to_vec()
+                        };
+                        // SAFETY: the copy ranges were validated when recorded.
+                        let dst_before = unsafe {
+                            std::slice::from_raw_parts(
+                                dst_ptr.add(dst_offset as usize),
+                                sample_len,
+                            )
+                            .to_vec()
+                        };
+                        tracing::info!(
+                            src = ?src.0,
+                            dst = ?dst.0,
+                            src_size,
+                            dst_size,
+                            src_offset,
+                            dst_offset,
+                            len,
+                            src_bytes = ?src_bytes,
+                            dst_before = ?dst_before,
+                            "Frame-16 copy involving a 96-byte buffer"
+                        );
+                    }
                     plans.push(VkCopyPlan {
                         src: src_ptr,
                         src_size,
@@ -2934,8 +3194,14 @@ pub(crate) fn execute_vk(lists: &[This]) -> bool {
 #[cfg(not(windows))]
 struct TemporaryVkBindings {
     context: &'static crate::vulkan::VulkanContext,
-    buffers: Vec<crate::vulkan::memory::HostBuffer>,
+    buffers: Vec<(crate::vulkan::memory::HostBuffer, bool)>,
     samplers: Vec<ash::vk::Sampler>,
+    default_sampler: Option<ash::vk::Sampler>,
+    zero_buffer_storage: Vec<Box<[u8]>>,
+    fallback_images: Vec<(
+        victory_shader::emit::spirv::SpirvDescriptorKind,
+        crate::vulkan::image::VulkanImage,
+    )>,
     _resources: Vec<VkResource>,
 }
 
@@ -2946,13 +3212,171 @@ impl TemporaryVkBindings {
             context,
             buffers: Vec::new(),
             samplers: Vec::new(),
+            default_sampler: None,
+            zero_buffer_storage: Vec::new(),
+            fallback_images: Vec::new(),
             _resources: Vec::new(),
+        }
+    }
+
+    fn fallback_value(
+        &mut self,
+        kind: victory_shader::emit::spirv::SpirvDescriptorKind,
+    ) -> anyhow::Result<crate::vulkan::shader::DescriptorValue> {
+        use victory_shader::emit::spirv::SpirvDescriptorKind as Kind;
+
+        match kind {
+            Kind::UniformBuffer | Kind::StorageBuffer => {
+                let mut storage = vec![0u8; 256].into_boxed_slice();
+                let buffer = self.context.import_host_buffer(
+                    storage.as_mut_ptr().cast(),
+                    storage.len() as u64,
+                    ash::vk::BufferUsageFlags::UNIFORM_BUFFER
+                        | ash::vk::BufferUsageFlags::STORAGE_BUFFER,
+                )?;
+                let value = crate::vulkan::shader::DescriptorValue::Buffer(
+                    ash::vk::DescriptorBufferInfo::default()
+                        .buffer(buffer.buffer)
+                        .offset(0)
+                        .range(buffer.size),
+                );
+                self.zero_buffer_storage.push(storage);
+                self.buffers.push((buffer, false));
+                Ok(value)
+            }
+            Kind::SampledImage2d
+            | Kind::SampledImage3d
+            | Kind::SampledImageCube
+            | Kind::SampledImage2dArray
+            | Kind::StorageImage1d
+            | Kind::StorageImage2d
+            | Kind::StorageImage3d
+            | Kind::StorageImage1dArray
+            | Kind::StorageImage2dArray => {
+                let mut index = self
+                    .fallback_images
+                    .iter()
+                    .position(|(cached_kind, _)| *cached_kind == kind);
+                if index.is_none() {
+                    use ash::vk::{ImageCreateFlags, ImageType, ImageViewType};
+                    let (image_type, view_type, depth, layers, flags) = match kind {
+                        Kind::SampledImage2d | Kind::StorageImage2d => (
+                            ImageType::TYPE_2D,
+                            ImageViewType::TYPE_2D,
+                            1,
+                            1,
+                            ImageCreateFlags::empty(),
+                        ),
+                        Kind::SampledImage3d | Kind::StorageImage3d => (
+                            ImageType::TYPE_3D,
+                            ImageViewType::TYPE_3D,
+                            1,
+                            1,
+                            ImageCreateFlags::empty(),
+                        ),
+                        Kind::SampledImageCube => (
+                            ImageType::TYPE_2D,
+                            ImageViewType::CUBE,
+                            1,
+                            6,
+                            ImageCreateFlags::CUBE_COMPATIBLE,
+                        ),
+                        Kind::SampledImage2dArray | Kind::StorageImage2dArray => (
+                            ImageType::TYPE_2D,
+                            ImageViewType::TYPE_2D_ARRAY,
+                            1,
+                            1,
+                            ImageCreateFlags::empty(),
+                        ),
+                        Kind::StorageImage1d => (
+                            ImageType::TYPE_1D,
+                            ImageViewType::TYPE_1D,
+                            1,
+                            1,
+                            ImageCreateFlags::empty(),
+                        ),
+                        Kind::StorageImage1dArray => (
+                            ImageType::TYPE_1D,
+                            ImageViewType::TYPE_1D_ARRAY,
+                            1,
+                            1,
+                            ImageCreateFlags::empty(),
+                        ),
+                        _ => unreachable!("image fallback kind was matched above"),
+                    };
+                    let mut image = crate::vulkan::image::VulkanImage::new_texture_with_flags(
+                        self.context,
+                        1,
+                        1,
+                        depth,
+                        layers,
+                        image_type,
+                        view_type,
+                        ash::vk::Format::R8G8B8A8_UNORM,
+                        flags,
+                    )?;
+                    if let Err(error) = image.clear_zero(self.context) {
+                        image.destroy(self.context);
+                        return Err(error);
+                    }
+                    self.fallback_images.push((kind, image));
+                    index = Some(self.fallback_images.len() - 1);
+                }
+                let image = &mut self.fallback_images[index.expect("image fallback cached")].1;
+                let layout = if matches!(
+                    kind,
+                    Kind::StorageImage1d
+                        | Kind::StorageImage2d
+                        | Kind::StorageImage3d
+                        | Kind::StorageImage1dArray
+                        | Kind::StorageImage2dArray
+                ) {
+                    image.prepare_storage(self.context)?;
+                    ash::vk::ImageLayout::GENERAL
+                } else {
+                    image.prepare_sampled(self.context)?;
+                    ash::vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                };
+                Ok(crate::vulkan::shader::DescriptorValue::Image(
+                    ash::vk::DescriptorImageInfo::default()
+                        .image_view(image.view)
+                        .image_layout(layout),
+                ))
+            }
+            Kind::Sampler => {
+                let sampler = if let Some(sampler) = self.default_sampler {
+                    sampler
+                } else {
+                    let info = ash::vk::SamplerCreateInfo::default()
+                        .mag_filter(ash::vk::Filter::LINEAR)
+                        .min_filter(ash::vk::Filter::LINEAR)
+                        .mipmap_mode(ash::vk::SamplerMipmapMode::LINEAR)
+                        .address_mode_u(ash::vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                        .address_mode_v(ash::vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                        .address_mode_w(ash::vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                        .min_lod(0.0)
+                        .max_lod(0.0)
+                        .unnormalized_coordinates(false);
+                    let sampler = unsafe { self.context.device.create_sampler(&info, None) }
+                        .map_err(|error| anyhow::anyhow!("creating fallback Vulkan sampler: {error}"))?;
+                    self.samplers.push(sampler);
+                    self.default_sampler = Some(sampler);
+                    sampler
+                };
+                Ok(crate::vulkan::shader::DescriptorValue::Image(
+                    ash::vk::DescriptorImageInfo::default().sampler(sampler),
+                ))
+            }
+            _ => anyhow::bail!("no fallback resource for descriptor kind {kind:?}"),
         }
     }
 
     fn readback(&self) -> anyhow::Result<()> {
         let mut first_error = None;
-        for buffer in &self.buffers {
+        for (buffer, writable) in &self.buffers {
+            if !writable {
+                continue;
+            }
             if let Err(error) = self
                 .context
                 .readback_host_buffer(buffer, &[(0, buffer.size)])
@@ -2968,13 +3392,157 @@ impl TemporaryVkBindings {
 #[cfg(not(windows))]
 impl Drop for TemporaryVkBindings {
     fn drop(&mut self) {
+        for (_, image) in self.fallback_images.drain(..) {
+            image.destroy(self.context);
+        }
         for sampler in self.samplers.drain(..) {
             unsafe { self.context.device.destroy_sampler(sampler, None) };
         }
-        for buffer in self.buffers.drain(..) {
+        for (buffer, _) in self.buffers.drain(..) {
             self.context.destroy_host_buffer(buffer);
         }
     }
+}
+
+#[cfg(not(windows))]
+enum VkTableBinding {
+    View(crate::descriptor::View),
+    Fallback(crate::vulkan::shader::DescriptorValue),
+}
+
+#[cfg(not(windows))]
+fn resolve_vk_table_binding(
+    handle: u64,
+    kind: victory_shader::emit::spirv::SpirvDescriptorKind,
+    temporary: &mut TemporaryVkBindings,
+) -> anyhow::Result<VkTableBinding> {
+    match crate::descriptor::view(handle) {
+        Some(view) => Ok(VkTableBinding::View(view)),
+        None => Ok(VkTableBinding::Fallback(
+            temporary.fallback_value(kind)?,
+        )),
+    }
+}
+
+#[cfg(not(windows))]
+fn resolve_vk_image_binding(
+    view: Option<&crate::descriptor::View>,
+    kind: victory_shader::emit::spirv::SpirvDescriptorKind,
+    temporary: &mut TemporaryVkBindings,
+) -> anyhow::Result<(ash::vk::DescriptorImageInfo, Option<This>)> {
+    use victory_shader::emit::spirv::SpirvDescriptorKind as Kind;
+
+    let resource = match view {
+        Some(crate::descriptor::View::Shader(resource, _)) if *resource != 0 => {
+            Some(*resource as This)
+        }
+        Some(crate::descriptor::View::Unordered(resource, _, _)) if *resource != 0 => {
+            Some(*resource as This)
+        }
+        _ => None,
+    };
+    if let Some(resource) = resource
+        && let Some(image) = crate::resource::with_vulkan_image(resource, |image, context| {
+            let layout = if matches!(
+                kind,
+                Kind::SampledImage2d
+                    | Kind::SampledImage3d
+                    | Kind::SampledImageCube
+                    | Kind::SampledImage2dArray
+            ) {
+                image.prepare_sampled(context)?;
+                ash::vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            } else {
+                image.prepare_storage(context)?;
+                ash::vk::ImageLayout::GENERAL
+            };
+            Ok(ash::vk::DescriptorImageInfo::default()
+                .image_view(image.view)
+                .image_layout(layout))
+        })?
+    {
+        temporary._resources.push(VkResource::retain(resource));
+        return Ok((image, Some(resource)));
+    }
+    match temporary.fallback_value(kind)? {
+        crate::vulkan::shader::DescriptorValue::Image(image) => Ok((image, None)),
+        _ => anyhow::bail!("null image descriptor resolved to a non-image fallback"),
+    }
+}
+
+#[cfg(not(windows))]
+fn vulkan_primitive_topology(topology: u32) -> Option<ash::vk::PrimitiveTopology> {
+    use ash::vk::PrimitiveTopology as VkTopology;
+
+    Some(match topology {
+        0 | 4 | 17 | 19 | 32 => VkTopology::TRIANGLE_LIST,
+        1 => VkTopology::POINT_LIST,
+        2 => VkTopology::LINE_LIST,
+        3 | 18 => VkTopology::LINE_STRIP,
+        5 | 20 => VkTopology::TRIANGLE_STRIP,
+        6 => VkTopology::TRIANGLE_FAN,
+        10 => VkTopology::LINE_LIST_WITH_ADJACENCY,
+        11 => VkTopology::LINE_STRIP_WITH_ADJACENCY,
+        12 => VkTopology::TRIANGLE_LIST_WITH_ADJACENCY,
+        13 => VkTopology::TRIANGLE_STRIP_WITH_ADJACENCY,
+        33..=64 => VkTopology::PATCH_LIST,
+        _ => return None,
+    })
+}
+
+#[cfg(not(windows))]
+fn spirv_output_stores(words: &[u32], decoration: u32) -> Vec<(u32, Option<[u32; 4]>)> {
+    let mut locations = std::collections::HashMap::new();
+    let mut outputs = std::collections::HashSet::new();
+    let mut constants = std::collections::HashMap::new();
+    let mut vectors = std::collections::HashMap::new();
+    let mut stores = Vec::new();
+    let mut at = 5;
+    while at < words.len() {
+        let header = words[at];
+        let count = (header >> 16) as usize;
+        if count == 0 || at + count > words.len() {
+            break;
+        }
+        let operands = &words[at + 1..at + count];
+        match (header as u16, operands) {
+            (71, [id, kind, value, ..]) if *kind == decoration => {
+                locations.insert(*id, *value);
+            }
+            (59, [_, id, 3, ..]) => {
+                outputs.insert(*id);
+            }
+            (43, [_, id, value, ..]) => {
+                constants.insert(*id, *value);
+            }
+            (124, [_, id, source, ..]) => {
+                if let Some(value) = constants.get(source).copied() {
+                    constants.insert(*id, value);
+                }
+            }
+            (80, [_, id, components @ ..]) => {
+                if components.len() == 4 {
+                    let value = components
+                        .iter()
+                        .map(|component| constants.get(component).copied())
+                        .collect::<Option<Vec<_>>>()
+                        .and_then(|values| values.try_into().ok());
+                    if let Some(value) = value {
+                        vectors.insert(*id, value);
+                    }
+                }
+            }
+            (62, [pointer, value, ..]) if outputs.contains(pointer) => {
+                if let Some(&location) = locations.get(pointer) {
+                    stores.push((location, vectors.get(value).copied()));
+                }
+            }
+            _ => {}
+        }
+        at += count;
+    }
+    stores.sort_by_key(|(location, _)| *location);
+    stores
 }
 
 #[cfg(not(windows))]
@@ -2996,8 +3564,23 @@ fn run_vk_draw(
     root_views: [u64; 32],
 ) -> anyhow::Result<()> {
     anyhow::ensure!(count > 0 && instances > 0, "empty D3D12 draw");
+    let frame = crate::queue::upcoming_frame();
+    let diagnose = frame == 16;
+    let shader_hashes = diagnose
+        .then(|| crate::pipeline::vulkan_shader_hashes(pipeline))
+        .flatten();
+    let shader_metadata = diagnose
+        .then(|| crate::pipeline::vulkan_shader_metadata(pipeline))
+        .flatten();
+    let viewport_values =
+        viewport.map(|v| (v.x, v.y, v.width, v.height, v.min_depth, v.max_depth));
+    let scissor_values = scissor.map(|r| (r.left, r.top, r.right, r.bottom));
+    let topology_value = topology;
+    let indexed = index_buffer.is_some();
     let (vertex, pixel) = crate::pipeline::vulkan_shaders(pipeline)
-        .ok_or_else(|| anyhow::anyhow!("pipeline does not have translatable VS and PS"))?;
+        .ok_or_else(|| anyhow::anyhow!(UNTRANSLATABLE_GRAPHICS_PIPELINE))?;
+    let vertex_fallbacks = vertex.fallback_instructions.clone();
+    let pixel_fallbacks = pixel.fallback_instructions.clone();
     let descriptors: Vec<_> = vertex
         .descriptors
         .iter()
@@ -3011,48 +3594,14 @@ fn run_vk_draw(
         .transpose()?;
     let mut temporary = TemporaryVkBindings::new(context);
     let mut descriptor_values = Vec::with_capacity(descriptors.len());
+    let mut descriptor_binding_diagnostics = Vec::new();
+    use victory_shader::emit::spirv::SpirvDescriptorKind as Kind;
     for descriptor in &descriptors {
-        let slot = descriptor.set as usize;
         if descriptor.static_sampler {
-            let root_info = root_info
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("static sampler requires a root signature"))?;
-            let mut matching_samplers = root_info
-                .static_samplers
-                .iter()
-                .filter(|sampler| sampler.shader_register == descriptor.binding);
-            let sampler = matching_samplers.next().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "static sampler register {} is absent from the root signature",
-                    descriptor.binding
-                )
-            })?;
-            anyhow::ensure!(
-                matching_samplers.next().is_none(),
-                "static sampler register {} is ambiguous across register spaces",
-                descriptor.binding
-            );
-            let sampler = context.create_d3d12_sampler([
-                sampler.filter,
-                sampler.address_u,
-                sampler.address_v,
-                sampler.address_w,
-                sampler.mip_lod_bias,
-                sampler.max_anisotropy,
-                sampler.comparison_func,
-                sampler.border_color,
-                sampler.min_lod,
-                sampler.max_lod,
-                sampler.shader_register,
-                sampler.register_space,
-                sampler.visibility,
-            ])?;
-            temporary.samplers.push(sampler);
-            descriptor_values.push(crate::vulkan::shader::DescriptorValue::Image(
-                ash::vk::DescriptorImageInfo::default().sampler(sampler),
-            ));
+            descriptor_values.push(temporary.fallback_value(Kind::Sampler)?);
             continue;
         }
+        let slot = descriptor.set as usize;
         anyhow::ensure!(
             slot < root_views.len(),
             "root slot {slot} exceeds D3D12 limit"
@@ -3081,35 +3630,42 @@ fn run_vk_draw(
         } else {
             root_views[slot]
         };
-        let view =
-            if is_table {
-                Some(crate::descriptor::view(handle).ok_or_else(|| {
-                    anyhow::anyhow!("missing D3D12 view at descriptor {handle:#x}")
-                })?)
-            } else {
-                None
-            };
-        use victory_shader::emit::spirv::SpirvDescriptorKind as Kind;
+        let view = match if is_table {
+            Some(resolve_vk_table_binding(
+                handle,
+                descriptor.kind,
+                &mut temporary,
+            )?)
+        } else {
+            None
+        } {
+            Some(VkTableBinding::View(view)) => Some(view),
+            Some(VkTableBinding::Fallback(value)) => {
+                descriptor_values.push(value);
+                continue;
+            }
+            None => None,
+        };
         match descriptor.kind {
             Kind::UniformBuffer | Kind::StorageBuffer => {
-                let (resource, pointer, size) = match view {
-                    Some(crate::descriptor::View::Constant(address, size)) => {
-                        resolve_vulkan_buffer_address(address, u64::from(size))?
-                    }
-                    Some(crate::descriptor::View::Shader(resource, _))
-                    | Some(crate::descriptor::View::Unordered(resource, _, _)) => {
-                        let resource = resource as This;
-                        let (pointer, size) = crate::resource::buffer_bytes(resource)
-                            .ok_or_else(|| anyhow::anyhow!("descriptor is not a buffer view"))?;
-                        (resource, pointer, size)
-                    }
-                    Some(_) => anyhow::bail!("descriptor kind is not a supported buffer view"),
-                    None => {
-                        anyhow::ensure!(handle != 0, "root buffer descriptor {slot} was not set");
-                        resolve_vulkan_buffer_address(handle, 0)?
-                    }
+                let Some((resource, pointer, size, writable)) =
+                    resolve_vulkan_buffer_binding(view, handle, root_parameter, descriptor.kind)?
+                else {
+                    descriptor_values.push(temporary.fallback_value(descriptor.kind)?);
+                    continue;
                 };
-                temporary._resources.push(VkResource::retain(resource));
+                if !resource.is_null() {
+                    temporary._resources.push(VkResource::retain(resource));
+                }
+                if diagnose {
+                    let sample_len = size.min(64) as usize;
+                    let first_bytes = (sample_len > 0)
+                        .then(|| unsafe { std::slice::from_raw_parts(pointer, sample_len).to_vec() });
+                    descriptor_binding_diagnostics.push(format!(
+                        "buffer set={} binding={} kind={:?} handle={handle:#x} resource={resource:p} pointer={pointer:p} size={size} first_bytes={first_bytes:?}",
+                        descriptor.set, descriptor.binding, descriptor.kind
+                    ));
+                }
                 let buffer = context.import_host_buffer(
                     pointer.cast(),
                     size,
@@ -3122,41 +3678,28 @@ fn run_vk_draw(
                         .offset(0)
                         .range(size),
                 ));
-                temporary.buffers.push(buffer);
+                temporary.buffers.push((buffer, writable));
             }
             Kind::SampledImage2d
             | Kind::SampledImage3d
             | Kind::SampledImageCube
             | Kind::SampledImage2dArray
-            | Kind::StorageImage2d => {
-                let resource = match view {
-                    Some(crate::descriptor::View::Shader(resource, _))
-                    | Some(crate::descriptor::View::Unordered(resource, _, _)) => resource as This,
-                    _ => anyhow::bail!("image descriptor does not reference a texture resource"),
-                };
-                temporary._resources.push(VkResource::retain(resource));
-                let image_info = crate::resource::with_vulkan_image(resource, |image, context| {
-                    if matches!(
-                        descriptor.kind,
-                        Kind::SampledImage2d
-                            | Kind::SampledImage3d
-                            | Kind::SampledImageCube
-                            | Kind::SampledImage2dArray
-                    ) {
-                        image.prepare_sampled(context)?;
-                    } else {
-                        image.prepare_storage(context)?;
-                    }
-                    Ok(ash::vk::DescriptorImageInfo::default()
-                        .image_view(image.view)
-                        .image_layout(image.layout))
-                })?
-                .ok_or_else(|| anyhow::anyhow!("descriptor texture has no Vulkan image"))?;
+            | Kind::StorageImage1d
+            | Kind::StorageImage2d
+            | Kind::StorageImage3d
+            | Kind::StorageImage1dArray
+            | Kind::StorageImage2dArray => {
+                let (image_info, _) =
+                    resolve_vk_image_binding(view.as_ref(), descriptor.kind, &mut temporary)?;
                 descriptor_values.push(crate::vulkan::shader::DescriptorValue::Image(image_info));
             }
             Kind::Sampler => {
                 let description = match view {
                     Some(crate::descriptor::View::Sampler(description)) => description,
+                    None if is_table => {
+                        descriptor_values.push(temporary.fallback_value(descriptor.kind)?);
+                        continue;
+                    }
                     _ => anyhow::bail!("sampler descriptor is missing a D3D12 sampler"),
                 };
                 let sampler = context.create_d3d12_sampler(description)?;
@@ -3177,15 +3720,10 @@ fn run_vk_draw(
         min_depth: v.min_depth,
         max_depth: v.max_depth,
     });
-    let topology = match topology {
-        0 | 4 => ash::vk::PrimitiveTopology::TRIANGLE_LIST,
-        1 => ash::vk::PrimitiveTopology::POINT_LIST,
-        2 => ash::vk::PrimitiveTopology::LINE_LIST,
-        3 => ash::vk::PrimitiveTopology::LINE_STRIP,
-        5 => ash::vk::PrimitiveTopology::TRIANGLE_STRIP,
-        value => anyhow::bail!("unsupported D3D12 primitive topology {value}"),
-    };
+    let topology = vulkan_primitive_topology(topology)
+        .ok_or_else(|| anyhow::anyhow!("unsupported D3D12 primitive topology {topology}"))?;
     let mut draw_scissor = None;
+    let mut vertex_buffer_diagnostics = Vec::new();
     let rendered = crate::resource::with_vulkan_image(target, |image, context| {
         if let Some(rect) = scissor {
             let x0 = rect.left.clamp(0, image.width as i32);
@@ -3195,6 +3733,7 @@ fn run_vk_draw(
             if x1 <= x0 || y1 <= y0 {
                 return Ok(());
             }
+
             draw_scissor = Some(ash::vk::Rect2D {
                 offset: ash::vk::Offset2D { x: x0, y: y0 },
                 extent: ash::vk::Extent2D {
@@ -3217,7 +3756,7 @@ fn run_vk_draw(
                     .checked_add(u64::from(view.size))
                     .ok_or_else(|| anyhow::anyhow!("index buffer range overflow"))?;
                 anyhow::ensure!(end <= size, "index buffer view exceeds its resource");
-                let ptr = unsafe { base.add(view.offset as usize) }.cast();
+                let ptr = unsafe { base.add(view.offset as usize) }.cast::<std::ffi::c_void>();
                 Ok((ptr, u64::from(view.size), kind))
             })
             .transpose()?;
@@ -3230,8 +3769,26 @@ fn run_vk_draw(
                 .checked_add(u64::from(view.size))
                 .ok_or_else(|| anyhow::anyhow!("vertex buffer range overflow"))?;
             anyhow::ensure!(end <= size, "vertex buffer view exceeds its resource");
-            let ptr = unsafe { base.add(view.offset as usize) }.cast();
+            let ptr = unsafe { base.add(view.offset as usize) }.cast::<std::ffi::c_void>();
             vertex_views.push((view.slot, ptr, u64::from(view.size), view.stride));
+            if diagnose {
+                let byte_count = usize::try_from(u64::from(view.size).min(16)).unwrap_or(0);
+                let mut first_bytes = vec![0; byte_count];
+                // SAFETY: the resource mapping and view range were checked above.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        ptr.cast::<u8>(),
+                        first_bytes.as_mut_ptr(),
+                        byte_count,
+                    );
+                }
+                vertex_buffer_diagnostics.push((
+                    view.slot,
+                    view.address,
+                    view.stride,
+                    first_bytes,
+                ));
+            }
         }
         image.draw_spirv(
             context,
@@ -3255,8 +3812,104 @@ fn run_vk_draw(
     })?;
     if rendered.is_some() {
         temporary.readback()?;
+        if diagnose {
+            let probe = crate::resource::readback_vulkan_texture(target);
+            let (nonzero_bytes, any_nonzero, center_pixel, probe_error) = match probe {
+                Ok(Some(bytes)) => {
+                    let nonzero = bytes.iter().filter(|&&byte| byte != 0).count();
+                    let extent = crate::resource::texture_memory(target)
+                        .map(|(_, desc)| (desc.width as usize, desc.height as usize));
+                    let center: Option<[u8; 4]> = extent.and_then(|(width, height)| {
+                        if width == 0 || height == 0 {
+                            return None;
+                        }
+                        let offset = (height / 2 * width + width / 2) * 4;
+                        bytes
+                            .get(offset..offset + 4)
+                            .and_then(|pixel| pixel.try_into().ok())
+                    });
+                    (Some(nonzero), Some(nonzero > 0), center, None)
+                }
+                Ok(None) => (None, None, None, None),
+                Err(error) => (None, None, None, Some(format!("{error:#}"))),
+            };
+            let rt_extent = crate::resource::texture_memory(target)
+                .map(|(_, desc)| (desc.width, desc.height));
+            let rt_format = crate::resource::texture_formats(target);
+            let vk_dynamic_viewport = viewport_values.unwrap_or_else(|| {
+                let (width, height) = rt_extent.unwrap_or((0, 0));
+                (0.0, 0.0, width as f32, height as f32, 0.0, 1.0)
+            });
+            let vk_dynamic_scissor = draw_scissor.unwrap_or_else(|| {
+                let (width, height) = rt_extent.unwrap_or((0, 0));
+                ash::vk::Rect2D {
+                    offset: ash::vk::Offset2D { x: 0, y: 0 },
+                    extent: ash::vk::Extent2D {
+                        width: width.min(u64::from(u32::MAX)) as u32,
+                        height,
+                    },
+                }
+            });
+            let fragment_output_stores = spirv_output_stores(&pixel.words, 30);
+            let vertex_builtin_stores = spirv_output_stores(&vertex.words, 11);
+            let vb_addr = vertex_buffer_diagnostics
+                .first()
+                .map(|(_, address, _, _)| format!("{address:#x}"));
+            let vb_first_16 = vertex_buffer_diagnostics
+                .first()
+                .map(|(_, _, _, bytes)| bytes.as_slice());
+            tracing::info!(
+                frame,
+                vs_hash = ?shader_hashes.as_ref().map(|(vs, _)| vs),
+                ps_hash = ?shader_hashes.as_ref().map(|(_, ps)| ps),
+                vertex_count = count,
+                index_count = indexed.then_some(count),
+                instance_count = instances,
+                first_vertex = first,
+                first_instance,
+                base_vertex,
+                indexed,
+                topology = topology_value,
+                vk_topology = ?vulkan_primitive_topology(topology_value),
+                vb_addr = ?vb_addr,
+                vb_first_16 = ?vb_first_16,
+                vertex_buffers = ?vertex_buffer_diagnostics,
+                input_layout = ?input_layout,
+                rt_ptr = format_args!("{target:p}"),
+                rt_extent = ?rt_extent,
+                rt_format = ?rt_format,
+                viewport = ?viewport_values,
+                scissor = ?scissor_values,
+                vk_dynamic_viewport = ?vk_dynamic_viewport,
+                vk_dynamic_scissor = ?vk_dynamic_scissor,
+                vk_cull_mode = "NONE",
+                vk_front_face = "CLOCKWISE",
+                vk_depth_test_enable = false,
+                vk_depth_write_enable = false,
+                vk_depth_compare_op = "not_applicable (no depth-stencil state or attachment)",
+                vk_blend_enable = false,
+                vk_color_write_mask = "RGBA",
+                vs_fallback_instructions = ?vertex_fallbacks,
+                ps_fallback_instructions = ?pixel_fallbacks,
+                shader_metadata = ?shader_metadata,
+                descriptor_bindings = ?descriptor_binding_diagnostics,
+                bound_root_views = ?root_views
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, view)| **view != 0)
+                    .collect::<Vec<_>>(),
+                vertex_builtin_stores = ?vertex_builtin_stores,
+                fragment_output_stores = ?fragment_output_stores,
+                rt_nonzero_bytes = ?nonzero_bytes,
+                rt_has_nonzero_bytes = ?any_nonzero,
+                rt_center_pixel_rgba = ?center_pixel,
+                probe_error = ?probe_error,
+                "frame-16 Vulkan draw and target probe"
+            );
+        }
     }
     anyhow::ensure!(rendered.is_some(), "D3D12 draw target is not a texture");
+    crate::resource::note_vulkan_present_target(target);
     Ok(())
 }
 
@@ -3268,6 +3921,11 @@ fn run_vk_dispatch(
     root: Option<crate::root::RootRef>,
     views: [u64; 32],
 ) -> anyhow::Result<()> {
+    let frame = crate::queue::upcoming_frame();
+    let diagnose = frame == 16;
+    let shader_hash = diagnose
+        .then(|| crate::pipeline::vulkan_compute_shader_hash(pipeline))
+        .flatten();
     let shader = crate::pipeline::vulkan_compute_shader(pipeline)
         .ok_or_else(|| anyhow::anyhow!("pipeline does not have a translatable compute shader"))?;
     let context = crate::vulkan::context()?;
@@ -3275,14 +3933,18 @@ fn run_vk_dispatch(
         .as_ref()
         .map(|root| crate::root::vulkan_info(root.this()))
         .transpose()?;
-    let mut buffers = Vec::with_capacity(shader.descriptors.len());
+    let mut temporary = TemporaryVkBindings::new(context);
+    let mut image_store_targets = Vec::new();
     let result = (|| {
         use crate::vulkan::shader::DescriptorValue;
         use victory_shader::emit::spirv::SpirvDescriptorKind as Kind;
 
         let mut descriptor_values = Vec::with_capacity(shader.descriptors.len());
-        let mut retained_resources = Vec::new();
         for descriptor in &shader.descriptors {
+            if descriptor.static_sampler {
+                descriptor_values.push(temporary.fallback_value(Kind::Sampler)?);
+                continue;
+            }
             let slot = descriptor.set as usize;
             let root_parameter = root_info
                 .as_ref()
@@ -3290,6 +3952,10 @@ fn run_vk_dispatch(
                 .ok_or_else(|| {
                     anyhow::anyhow!("shader descriptor refers to missing root slot {slot}")
                 })?;
+            let is_table = matches!(
+                &root_parameter.kind,
+                crate::root::VulkanRootParameterKind::Table(_)
+            );
             let handle = match &root_parameter.kind {
                 crate::root::VulkanRootParameterKind::Table(_) => {
                     let base = views[slot];
@@ -3306,43 +3972,37 @@ fn run_vk_dispatch(
                 }
                 _ => views[slot],
             };
-            let view = if matches!(
-                &root_parameter.kind,
-                crate::root::VulkanRootParameterKind::Table(_)
-            ) {
-                Some(crate::descriptor::view(handle).ok_or_else(|| {
-                    anyhow::anyhow!("missing D3D12 view at descriptor {handle:#x}")
-                })?)
+            let view = match if is_table {
+                Some(resolve_vk_table_binding(
+                    handle,
+                    descriptor.kind,
+                    &mut temporary,
+                )?)
             } else {
                 None
+            } {
+                Some(VkTableBinding::View(view)) => Some(view),
+                Some(VkTableBinding::Fallback(value)) => {
+                    descriptor_values.push(value);
+                    continue;
+                }
+                None => None,
             };
             match descriptor.kind {
                 Kind::UniformBuffer | Kind::StorageBuffer => {
-                    let (resource, pointer, size) = match view {
-                        Some(crate::descriptor::View::Constant(address, size)) => {
-                            resolve_vulkan_buffer_address(address, u64::from(size))?
-                        }
-                        Some(crate::descriptor::View::Shader(resource, _))
-                        | Some(crate::descriptor::View::Unordered(resource, _, _)) => {
-                            let resource = resource as This;
-                            let (pointer, size) = crate::resource::buffer_bytes(resource)
-                                .ok_or_else(|| {
-                                    anyhow::anyhow!("descriptor is not a buffer view")
-                                })?;
-                            (resource, pointer, size)
-                        }
-                        Some(_) => {
-                            anyhow::bail!("descriptor kind is not a supported buffer view")
-                        }
-                        None => {
-                            anyhow::ensure!(
-                                handle != 0,
-                                "root buffer descriptor {slot} was not set"
-                            );
-                            resolve_vulkan_buffer_address(handle, 0)?
-                        }
+                    let Some((resource, pointer, size, writable)) = resolve_vulkan_buffer_binding(
+                        view,
+                        handle,
+                        root_parameter,
+                        descriptor.kind,
+                    )?
+                    else {
+                        descriptor_values.push(temporary.fallback_value(descriptor.kind)?);
+                        continue;
                     };
-                    retained_resources.push(VkResource::retain(resource));
+                    if !resource.is_null() {
+                        temporary._resources.push(VkResource::retain(resource));
+                    }
                     let buffer = context.import_host_buffer(
                         pointer.cast(),
                         size,
@@ -3355,32 +4015,43 @@ fn run_vk_dispatch(
                             .offset(0)
                             .range(size),
                     ));
-                    buffers.push(buffer);
+                    temporary.buffers.push((buffer, writable));
                 }
-                Kind::StorageImage2d => {
-                    let resource = match view {
-                        Some(crate::descriptor::View::Shader(resource, _))
-                        | Some(crate::descriptor::View::Unordered(resource, _, _)) => {
-                            resource as This
-                        }
-                        _ => anyhow::bail!(
-                            "storage-image descriptor does not reference a texture resource"
-                        ),
-                    };
-                    retained_resources.push(VkResource::retain(resource));
-                    let image_info =
-                        crate::resource::with_vulkan_image(resource, |image, context| {
-                            image.prepare_storage(context)?;
-                            Ok(ash::vk::DescriptorImageInfo::default()
-                                .image_view(image.view)
-                                .image_layout(image.layout))
-                        })?
-                        .ok_or_else(|| {
-                            anyhow::anyhow!("storage-image descriptor has no Vulkan image")
-                        })?;
+                Kind::SampledImage2d
+                | Kind::SampledImage3d
+                | Kind::SampledImageCube
+                | Kind::SampledImage2dArray
+                | Kind::StorageImage1d
+                | Kind::StorageImage2d
+                | Kind::StorageImage3d
+                | Kind::StorageImage1dArray
+                | Kind::StorageImage2dArray => {
+                    let (image_info, resource) =
+                        resolve_vk_image_binding(view.as_ref(), descriptor.kind, &mut temporary)?;
+                    if matches!(
+                        descriptor.kind,
+                        Kind::StorageImage1d
+                            | Kind::StorageImage2d
+                            | Kind::StorageImage3d
+                            | Kind::StorageImage1dArray
+                            | Kind::StorageImage2dArray
+                    ) && let Some(resource) = resource
+                    {
+                        image_store_targets.push(resource);
+                    }
                     descriptor_values.push(DescriptorValue::Image(image_info));
                 }
-                _ => anyhow::bail!("compute shader uses an unsupported descriptor type"),
+                Kind::Sampler => {
+                    let description = match view {
+                        Some(crate::descriptor::View::Sampler(description)) => description,
+                        _ => anyhow::bail!("sampler descriptor is missing a D3D12 sampler"),
+                    };
+                    let sampler = context.create_d3d12_sampler(description)?;
+                    temporary.samplers.push(sampler);
+                    descriptor_values.push(DescriptorValue::Image(
+                        ash::vk::DescriptorImageInfo::default().sampler(sampler),
+                    ));
+                }
             }
         }
         context.dispatch_compute_sync_with_descriptor_values(
@@ -3391,15 +4062,56 @@ fn run_vk_dispatch(
             &push_constants,
         )
     })();
-    let mut readback_error = None;
-    for buffer in buffers {
-        if let Err(error) = context.readback_host_buffer(&buffer, &[(0, buffer.size)])
-            && readback_error.is_none()
-        {
-            readback_error = Some(error);
+    if result.is_ok() {
+        let mut probed_targets = Vec::new();
+        for resource in image_store_targets {
+            if diagnose && probed_targets.contains(&(resource as usize)) {
+                continue;
+            }
+            if diagnose {
+                probed_targets.push(resource as usize);
+                let probe = crate::resource::readback_vulkan_texture(resource);
+                let (nonzero_bytes, any_nonzero, center_pixel, probe_error) = match probe {
+                    Ok(Some(bytes)) => {
+                        let nonzero = bytes.iter().filter(|&&byte| byte != 0).count();
+                        let extent = crate::resource::texture_memory(resource)
+                            .map(|(_, desc)| (desc.width as usize, desc.height as usize));
+                        let center: Option<[u8; 4]> = extent.and_then(|(width, height)| {
+                            if width == 0 || height == 0 {
+                                return None;
+                            }
+                            let offset = (height / 2 * width + width / 2) * 4;
+                            bytes
+                                .get(offset..offset + 4)
+                                .and_then(|pixel| pixel.try_into().ok())
+                        });
+                        (Some(nonzero), Some(nonzero > 0), center, None)
+                    }
+                    Ok(None) => (None, None, None, None),
+                    Err(error) => (None, None, None, Some(format!("{error:#}"))),
+                };
+                let uav_extent = crate::resource::texture_memory(resource)
+                    .map(|(_, desc)| (desc.width, desc.height));
+                let uav_format = crate::resource::texture_formats(resource);
+                tracing::info!(
+                    frame,
+                    cs_hash = ?shader_hash,
+                    groups = ?groups,
+                    uav_ptr = format_args!("{resource:p}"),
+                    uav_extent = ?uav_extent,
+                    uav_format = ?uav_format,
+                    uav_nonzero_bytes = ?nonzero_bytes,
+                    uav_has_nonzero_bytes = ?any_nonzero,
+                    uav_center_pixel_rgba = ?center_pixel,
+                    probe_error = ?probe_error,
+                    "frame-16 compute image-store target probe"
+                );
+            }
+            crate::resource::note_vulkan_present_target(resource);
         }
-        context.destroy_host_buffer(buffer);
     }
+    let readback_error = temporary.readback().err();
+    drop(temporary);
     match (result, readback_error) {
         (Ok(()), Some(error)) => Err(error),
         (Err(error), Some(readback_error)) => {
@@ -3422,14 +4134,194 @@ fn resolve_vulkan_buffer_address(
     let available = size
         .checked_sub(offset)
         .ok_or_else(|| anyhow::anyhow!("D3D12 buffer address exceeds its resource"))?;
+    let range = bounded_vulkan_buffer_range(
+        available,
+        requested_size,
+        victory_shader::emit::spirv::SpirvDescriptorKind::StorageBuffer,
+    )?;
+    let offset =
+        usize::try_from(offset).map_err(|_| anyhow::anyhow!("D3D12 buffer offset is too large"))?;
+    let pointer = unsafe { base.add(offset) };
+    Ok((resource, pointer, range))
+}
+
+#[cfg(not(windows))]
+const MAX_UNIFORM_BUFFER_WINDOW: u64 = 64 * 1024;
+#[cfg(not(windows))]
+const MAX_STORAGE_BUFFER_WINDOW: u64 = 16 * 1024 * 1024;
+
+#[cfg(not(windows))]
+fn bounded_vulkan_buffer_range(
+    available: u64,
+    requested_size: u64,
+    kind: victory_shader::emit::spirv::SpirvDescriptorKind,
+) -> anyhow::Result<u64> {
+    use victory_shader::emit::spirv::SpirvDescriptorKind as Kind;
+    let limit = match kind {
+        Kind::UniformBuffer => MAX_UNIFORM_BUFFER_WINDOW,
+        _ => MAX_STORAGE_BUFFER_WINDOW,
+    };
     let range = if requested_size == 0 {
-        available
+        available.min(limit)
     } else {
-        requested_size.min(available)
+        requested_size
+            .min(available)
+            .min(if kind == Kind::UniformBuffer {
+                MAX_UNIFORM_BUFFER_WINDOW
+            } else {
+                u64::MAX
+            })
     };
     anyhow::ensure!(range > 0, "D3D12 buffer descriptor has an empty range");
-    let pointer = unsafe { base.add(offset as usize) };
+    Ok(range)
+}
+
+#[cfg(not(windows))]
+fn resolve_vulkan_buffer_address_for_kind(
+    address: u64,
+    requested_size: u64,
+    kind: victory_shader::emit::spirv::SpirvDescriptorKind,
+) -> anyhow::Result<(This, *mut u8, u64)> {
+    let (resource, pointer, size) = resolve_vulkan_buffer_address(address, requested_size)?;
+    let size = bounded_vulkan_buffer_range(size, requested_size, kind)?;
+    Ok((resource, pointer, size))
+}
+
+#[cfg(not(windows))]
+fn resolve_vulkan_placed_buffer_address(
+    address: u64,
+    requested_size: u64,
+    kind: victory_shader::emit::spirv::SpirvDescriptorKind,
+) -> anyhow::Result<(This, *mut u8, u64)> {
+    let limit = match kind {
+        victory_shader::emit::spirv::SpirvDescriptorKind::UniformBuffer => {
+            MAX_UNIFORM_BUFFER_WINDOW
+        }
+        _ => MAX_STORAGE_BUFFER_WINDOW,
+    };
+    if crate::resource::buffer_at_address(address, 1).is_some() {
+        let (resource, pointer, size) = resolve_vulkan_buffer_address(address, requested_size)?;
+        return Ok((resource, pointer, size.min(limit)));
+    }
+
+    let size = if requested_size == 0 {
+        limit
+    } else {
+        requested_size.min(limit)
+    };
+    anyhow::ensure!(size > 0, "placed buffer descriptor has an empty range");
+    let pointer = usize::try_from(address)
+        .map_err(|_| anyhow::anyhow!("placed buffer address is too large"))?
+        as *mut u8;
+    Ok((std::ptr::null_mut(), pointer, size))
+}
+
+#[cfg(not(windows))]
+fn resolve_vulkan_resource_buffer_view(
+    resource: This,
+    description: Option<[u32; 10]>,
+    kind: victory_shader::emit::spirv::SpirvDescriptorKind,
+) -> anyhow::Result<(This, *mut u8, u64)> {
+    let (base, available) = crate::resource::buffer_bytes(resource)
+        .ok_or_else(|| anyhow::anyhow!("descriptor is not a buffer view"))?;
+    let (offset, requested) = match description.filter(|desc| desc[1] == 1) {
+        Some(desc) => {
+            let first_element = u64::from(desc[2]) | (u64::from(desc[3]) << 32);
+            let element_count = u64::from(desc[4]);
+            let element_size = u64::from(if desc[5] == 0 { 4 } else { desc[5] });
+            let offset = first_element
+                .checked_mul(element_size)
+                .ok_or_else(|| anyhow::anyhow!("buffer view offset overflow"))?;
+            let size = element_count
+                .checked_mul(element_size)
+                .ok_or_else(|| anyhow::anyhow!("buffer view size overflow"))?;
+            (offset, size)
+        }
+        None => (
+            0,
+            available.min(match kind {
+                victory_shader::emit::spirv::SpirvDescriptorKind::UniformBuffer => {
+                    MAX_UNIFORM_BUFFER_WINDOW
+                }
+                _ => MAX_STORAGE_BUFFER_WINDOW,
+            }),
+        ),
+    };
+    anyhow::ensure!(
+        offset <= available,
+        "buffer view starts beyond its resource"
+    );
+    let range = requested.min(available - offset);
+    anyhow::ensure!(range > 0, "buffer view has an empty range");
+    let range = if kind == victory_shader::emit::spirv::SpirvDescriptorKind::UniformBuffer {
+        range.min(MAX_UNIFORM_BUFFER_WINDOW)
+    } else {
+        range
+    };
+    let offset =
+        usize::try_from(offset).map_err(|_| anyhow::anyhow!("buffer view offset is too large"))?;
+    let pointer = unsafe { base.add(offset) };
     Ok((resource, pointer, range))
+}
+
+#[cfg(not(windows))]
+fn resolve_vulkan_buffer_binding(
+    view: Option<crate::descriptor::View>,
+    handle: u64,
+    root_parameter: &crate::root::VulkanRootParameter,
+    kind: victory_shader::emit::spirv::SpirvDescriptorKind,
+) -> anyhow::Result<Option<(This, *mut u8, u64, bool)>> {
+    use crate::descriptor::View;
+    use victory_shader::emit::spirv::SpirvDescriptorKind as Kind;
+
+    let writable = kind == Kind::StorageBuffer
+        && match view.as_ref() {
+            Some(View::Unordered(..)) => true,
+            Some(View::Placed(unordered, ..)) => *unordered,
+            Some(_) => false,
+            None => matches!(
+                &root_parameter.kind,
+                crate::root::VulkanRootParameterKind::Uav { .. }
+            ),
+        };
+    if let Some(View::Placed(_, resource, desc)) = view.as_ref() {
+        let base_address = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
+        if base_address == 0 {
+            return Ok(None);
+        }
+        let (byte_offset, byte_size) = if resource[0] == 1 && desc[1] == 1 {
+            let first_element = u64::from(desc[2]) | (u64::from(desc[3]) << 32);
+            let num_elements = u64::from(desc[4]);
+            let stride = u64::from(if desc[5] == 0 { 4 } else { desc[5] });
+            (
+                first_element.saturating_mul(stride),
+                num_elements.saturating_mul(stride),
+            )
+        } else {
+            (0, 0)
+        };
+        let address = base_address.saturating_add(byte_offset);
+        let (resource, pointer, size) =
+            resolve_vulkan_placed_buffer_address(address, byte_size, kind)?;
+        return Ok(Some((resource, pointer, size, writable)));
+    }
+    let (resource, pointer, size) = match view {
+        Some(View::Constant(address, size)) => {
+            resolve_vulkan_buffer_address_for_kind(address, u64::from(size), kind)?
+        }
+        Some(View::Shader(resource, description)) => {
+            resolve_vulkan_resource_buffer_view(resource as This, description, kind)?
+        }
+        Some(View::Unordered(resource, _, description)) => {
+            resolve_vulkan_resource_buffer_view(resource as This, description, kind)?
+        }
+        Some(_) => anyhow::bail!("descriptor kind is not a supported buffer view"),
+        None => {
+            anyhow::ensure!(handle != 0, "root buffer descriptor was not set");
+            resolve_vulkan_buffer_address_for_kind(handle, 0, kind)?
+        }
+    };
+    Ok(Some((resource, pointer, size, writable)))
 }
 
 #[cfg(not(windows))]
@@ -3469,6 +4361,7 @@ fn run_vk_clear(
         cleared.is_some(),
         "render-target clear references no texture"
     );
+    crate::resource::note_vulkan_present_target(resource);
     Ok(())
 }
 
@@ -3522,6 +4415,47 @@ fn run_vk_barrier() -> anyhow::Result<bool> {
 
 fn count_draw() {
     DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(not(windows))]
+type SkippedVulkanDraws = std::collections::BTreeMap<&'static str, (u64, Option<String>)>;
+
+#[cfg(not(windows))]
+static SKIPPED_VULKAN_DRAWS: std::sync::OnceLock<std::sync::Mutex<SkippedVulkanDraws>> =
+    std::sync::OnceLock::new();
+
+#[cfg(not(windows))]
+fn record_skipped_vulkan_draw(reason: &'static str, detail: Option<String>) {
+    let skipped = SKIPPED_VULKAN_DRAWS.get_or_init(Default::default);
+    skipped
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .entry(reason)
+        .and_modify(|(count, _)| *count += 1)
+        .or_insert((1, detail));
+}
+
+#[cfg(not(windows))]
+pub(crate) fn report_skipped_vulkan_draws(frame: u64) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static REPORTED: AtomicBool = AtomicBool::new(false);
+    let Some(skipped) = SKIPPED_VULKAN_DRAWS.get() else {
+        return;
+    };
+    let reasons: Vec<_> = skipped
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .iter()
+        .map(|(reason, (count, detail))| (*reason, *count, detail.clone()))
+        .collect();
+    if !reasons.is_empty() && !REPORTED.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            frame,
+            reasons = ?reasons,
+            "Vulkan draws have been skipped; first observed reasons and totals"
+        );
+    }
 }
 
 #[cfg(not(windows))]
@@ -4073,6 +5007,336 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn gdk_memory_copy_handles_overlapping_ranges() {
+        let mut bytes: [u8; 32] = std::array::from_fn(|index| index as u8);
+        let mut expected = bytes;
+        expected.copy_within(0..24, 4);
+        let address = bytes.as_mut_ptr() as u64;
+        copy_process_memory(address + 4, address, 24).expect("copy forwards");
+        assert_eq!(bytes, expected);
+
+        bytes = std::array::from_fn(|index| index as u8);
+        expected = bytes;
+        expected.copy_within(4..28, 0);
+        copy_process_memory(address, address + 4, 24).expect("copy backwards");
+        assert_eq!(bytes, expected);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn gdk_memory_copy_executes_in_command_list_order() {
+        let list = boxed(0, std::ptr::null(), false);
+        let list_ptr = (&*list as *const List).cast::<crate::object::Object>();
+        let source: Box<[u8]> = (0..64).map(|byte| byte as u8).collect();
+        let mut destination = vec![0u8; 64].into_boxed_slice();
+        copy_memory(
+            list_ptr,
+            destination.as_mut_ptr() as u64,
+            source.as_ptr() as u64,
+            destination.len() as u64,
+            0,
+        );
+        assert!(destination.iter().all(|&byte| byte == 0));
+
+        crate::queue::execute(std::ptr::null(), 1, &list_ptr);
+        assert_eq!(&*destination, &*source);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn caps_unbounded_storage_buffer_ranges() {
+        use victory_shader::emit::spirv::SpirvDescriptorKind as Kind;
+
+        assert_eq!(
+            bounded_vulkan_buffer_range(0x8bab_0000, 0, Kind::StorageBuffer).unwrap(),
+            MAX_STORAGE_BUFFER_WINDOW
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn caps_uniform_buffer_ranges_at_64_kib() {
+        use victory_shader::emit::spirv::SpirvDescriptorKind as Kind;
+
+        assert_eq!(
+            bounded_vulkan_buffer_range(0x8bab_0000, 0, Kind::UniformBuffer).unwrap(),
+            MAX_UNIFORM_BUFFER_WINDOW
+        );
+        assert_eq!(
+            bounded_vulkan_buffer_range(0x8bab_0000, 0x8bab_0000, Kind::UniformBuffer).unwrap(),
+            MAX_UNIFORM_BUFFER_WINDOW
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn resolves_placed_buffer_descriptors_from_their_gpu_address() {
+        use crate::descriptor::View;
+        use crate::root::{VulkanRootParameter, VulkanRootParameterKind};
+        use victory_shader::emit::spirv::SpirvDescriptorKind as Kind;
+
+        let mut backing = Box::new([0u8; 128]);
+        let base_address = backing.as_mut_ptr() as u64;
+        let mut resource = [0u32; 14];
+        resource[0] = 1;
+        let mut desc = [0u32; 16];
+        desc[1] = 1;
+        desc[2] = 2;
+        desc[4] = 20;
+        desc[5] = 4;
+        desc[10] = base_address as u32;
+        desc[11] = (base_address >> 32) as u32;
+        let root_parameter = VulkanRootParameter {
+            kind: VulkanRootParameterKind::Uav {
+                shader_register: 0,
+                register_space: 0,
+            },
+            visibility: 0,
+        };
+
+        let (resolved_resource, pointer, size, writable) = resolve_vulkan_buffer_binding(
+            Some(View::Placed(true, resource, desc)),
+            0,
+            &root_parameter,
+            Kind::StorageBuffer,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(resolved_resource.is_null());
+        assert_eq!(pointer, unsafe { backing.as_mut_ptr().add(8) });
+        assert_eq!(size, 80);
+        assert!(writable);
+
+        desc[2] = 0;
+        desc[4] = u32::MAX;
+        let (_, _, size, writable) = resolve_vulkan_buffer_binding(
+            Some(View::Placed(false, resource, desc)),
+            0,
+            &root_parameter,
+            Kind::UniformBuffer,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(size, MAX_UNIFORM_BUFFER_WINDOW);
+        assert!(!writable);
+
+        let (_, _, size, _) = resolve_vulkan_buffer_binding(
+            Some(View::Placed(true, resource, desc)),
+            0,
+            &root_parameter,
+            Kind::StorageBuffer,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(size, MAX_STORAGE_BUFFER_WINDOW);
+
+        desc[10] = 0;
+        desc[11] = 0;
+        assert!(
+            resolve_vulkan_buffer_binding(
+                Some(View::Placed(true, resource, desc)),
+                0,
+                &root_parameter,
+                Kind::StorageBuffer,
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn maps_d3d12_xbox_adjacency_and_patch_topologies() {
+        use ash::vk::PrimitiveTopology as VkTopology;
+
+        assert_eq!(vulkan_primitive_topology(17), Some(VkTopology::TRIANGLE_LIST));
+        assert_eq!(vulkan_primitive_topology(19), Some(VkTopology::TRIANGLE_LIST));
+        assert_eq!(
+            vulkan_primitive_topology(10),
+            Some(VkTopology::LINE_LIST_WITH_ADJACENCY)
+        );
+        assert_eq!(
+            vulkan_primitive_topology(11),
+            Some(VkTopology::LINE_STRIP_WITH_ADJACENCY)
+        );
+        assert_eq!(
+            vulkan_primitive_topology(12),
+            Some(VkTopology::TRIANGLE_LIST_WITH_ADJACENCY)
+        );
+        assert_eq!(
+            vulkan_primitive_topology(13),
+            Some(VkTopology::TRIANGLE_STRIP_WITH_ADJACENCY)
+        );
+        for topology in [33, 48, 64] {
+            assert_eq!(
+                vulkan_primitive_topology(topology),
+                Some(VkTopology::PATCH_LIST)
+            );
+        }
+        assert_eq!(vulkan_primitive_topology(65), None);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn identifies_non_fatal_vk_command_errors() {
+        assert!(is_untranslatable_graphics_pipeline(&anyhow::anyhow!(
+            UNTRANSLATABLE_GRAPHICS_PIPELINE
+        )));
+        assert!(!is_untranslatable_graphics_pipeline(&anyhow::anyhow!(
+            "unsupported D3D12 primitive topology 17"
+        )));
+        assert!(is_non_fatal_vk_command_error(&anyhow::anyhow!(
+            "pipeline does not have a translatable compute shader"
+        )));
+        assert!(is_non_fatal_vk_command_error(&anyhow::anyhow!(
+            "missing D3D12 view at descriptor 0x1234"
+        )));
+        assert!(!is_non_fatal_vk_command_error(&anyhow::anyhow!(
+            "submitting recorded Vulkan buffer copies failed"
+        )));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn deduplicates_skipped_command_warnings_by_command_and_error() {
+        let mut warned = std::collections::HashSet::new();
+        assert!(remember_skipped_vk_command(
+            &mut warned,
+            "draw",
+            "missing descriptor"
+        ));
+        assert!(!remember_skipped_vk_command(
+            &mut warned,
+            "draw",
+            "missing descriptor"
+        ));
+        assert!(remember_skipped_vk_command(
+            &mut warned,
+            "dispatch",
+            "missing descriptor"
+        ));
+        assert!(remember_skipped_vk_command(
+            &mut warned,
+            "draw",
+            "shader translation failed"
+        ));
+
+        for index in 3..MAX_SKIPPED_VK_COMMAND_WARNINGS {
+            assert!(remember_skipped_vk_command(
+                &mut warned,
+                "dispatch",
+                &format!("error {index}")
+            ));
+        }
+        assert_eq!(warned.len(), MAX_SKIPPED_VK_COMMAND_WARNINGS);
+        assert!(!remember_skipped_vk_command(
+            &mut warned,
+            "dispatch",
+            "additional unique error"
+        ));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn null_descriptor_handles_resolve_to_zero_fallback_bindings() {
+        let Ok(context) = crate::vulkan::context() else {
+            eprintln!("Skipping null-descriptor fallback test: no Vulkan 1.3 device");
+            return;
+        };
+        use crate::vulkan::shader::DescriptorValue;
+        use victory_shader::emit::spirv::SpirvDescriptorKind as Kind;
+
+        assert!(crate::descriptor::view(0).is_none());
+        let mut temporary = TemporaryVkBindings::new(context);
+        for kind in [Kind::UniformBuffer, Kind::StorageBuffer] {
+            let VkTableBinding::Fallback(DescriptorValue::Buffer(info)) =
+                resolve_vk_table_binding(0, kind, &mut temporary).expect("zero buffer fallback")
+            else {
+                panic!("{kind:?} should resolve to a buffer");
+            };
+            assert_ne!(info.buffer, ash::vk::Buffer::null());
+            assert_eq!(info.offset, 0);
+            assert_eq!(info.range, 256);
+        }
+        assert_eq!(temporary.zero_buffer_storage.len(), 2);
+        assert!(
+            temporary
+                .zero_buffer_storage
+                .iter()
+                .all(|buffer| buffer.iter().all(|&byte| byte == 0))
+        );
+
+        let image_kinds = [
+            Kind::SampledImage2d,
+            Kind::SampledImage3d,
+            Kind::SampledImageCube,
+            Kind::SampledImage2dArray,
+            Kind::StorageImage1d,
+            Kind::StorageImage2d,
+            Kind::StorageImage3d,
+            Kind::StorageImage1dArray,
+            Kind::StorageImage2dArray,
+        ];
+        for kind in image_kinds {
+            let VkTableBinding::Fallback(DescriptorValue::Image(info)) =
+                resolve_vk_table_binding(0, kind, &mut temporary).expect("black image fallback")
+            else {
+                panic!("{kind:?} should resolve to an image");
+            };
+            assert_ne!(info.image_view, ash::vk::ImageView::null());
+            let expected_layout = if matches!(
+                kind,
+                Kind::StorageImage1d
+                    | Kind::StorageImage2d
+                    | Kind::StorageImage3d
+                    | Kind::StorageImage1dArray
+                    | Kind::StorageImage2dArray
+            ) {
+                ash::vk::ImageLayout::GENERAL
+            } else {
+                ash::vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            };
+            assert_eq!(info.image_layout, expected_layout);
+        }
+        let null_uav = crate::descriptor::View::Unordered(0, 0, None);
+        let (info, resource) = crate::list::resolve_vk_image_binding(
+            Some(&null_uav),
+            Kind::StorageImage2d,
+            &mut temporary,
+        )
+        .expect("null UAV fallback");
+        assert!(resource.is_none());
+        assert_ne!(info.image_view, ash::vk::ImageView::null());
+        assert_eq!(info.image_layout, ash::vk::ImageLayout::GENERAL);
+        let buffer = crate::resource::test_buffer(64);
+        let buffer_view = crate::descriptor::View::Shader(buffer as usize, None);
+        let (info, resource) = crate::list::resolve_vk_image_binding(
+            Some(&buffer_view),
+            Kind::StorageImage2d,
+            &mut temporary,
+        )
+        .expect("buffer view should resolve to a zero image fallback");
+        assert!(resource.is_none());
+        assert_ne!(info.image_view, ash::vk::ImageView::null());
+        crate::object::release_interface(buffer);
+        let VkTableBinding::Fallback(DescriptorValue::Image(info)) =
+            resolve_vk_table_binding(0, Kind::Sampler, &mut temporary)
+                .expect("default sampler fallback")
+        else {
+            panic!("sampler should resolve to an image descriptor");
+        };
+        assert_ne!(info.sampler, ash::vk::Sampler::null());
+
+        let image = temporary
+            .fallback_images
+            .iter_mut()
+            .find_map(|(kind, image)| (*kind == Kind::StorageImage2d).then_some(image))
+            .expect("fallback image should be created");
+        assert_eq!(image.readback_rgba(context).expect("black image readback"), [0; 4]);
+    }
 
     #[cfg(not(windows))]
     #[test]

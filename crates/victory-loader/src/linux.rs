@@ -1,8 +1,9 @@
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Once};
 
 use anyhow::{Context, Result, bail};
 use victory_pe::{ImageInfo, ImportSymbol};
@@ -28,6 +29,13 @@ const DLL_THREAD_ATTACH: u32 = 2;
 const DLL_THREAD_DETACH: u32 = 3;
 const SCARLETT_IMAGE_BASE: usize = 0x140000000;
 const SCARLETT_TLS_ALLOCATOR: usize = 0x71c1560;
+const TEB_SIZE: usize = 0x4000;
+const TLS_ARRAY_OFFSET: usize = 0x1800;
+const TLS_ARRAY_CAPACITY: usize = 1024;
+
+thread_local! {
+    static CURRENT_TEB: Cell<usize> = const { Cell::new(0) };
+}
 
 #[derive(Clone)]
 struct ThreadImage {
@@ -36,8 +44,67 @@ struct ThreadImage {
     quiet: bool,
 }
 
+#[derive(Clone)]
+struct TlsModule {
+    image: LoadedImage,
+    index: usize,
+    primary: bool,
+}
+
 static THREAD_IMAGES: Mutex<Vec<ThreadImage>> = Mutex::new(Vec::new());
-static THREAD_NOTIFICATION_LOCK: Mutex<()> = Mutex::new(());
+static TLS_MODULES: Mutex<Vec<TlsModule>> = Mutex::new(Vec::new());
+static THREAD_NOTIFICATION_LOCK: ReentrantLock = ReentrantLock {
+    state: Mutex::new((None, 0)),
+    changed: Condvar::new(),
+};
+
+struct ReentrantLock {
+    state: Mutex<(Option<std::thread::ThreadId>, usize)>,
+    changed: Condvar,
+}
+
+impl ReentrantLock {
+    fn lock(&self) -> ReentrantLockGuard<'_> {
+        let current = std::thread::current().id();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match &state.0 {
+                None => {
+                    state.0 = Some(current.clone());
+                    state.1 = 1;
+                    break;
+                }
+                Some(owner) if *owner == current => {
+                    state.1 += 1;
+                    break;
+                }
+                Some(_) => {
+                    state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+        ReentrantLockGuard {
+            lock: self,
+            _not_send: std::marker::PhantomData,
+        }
+    }
+}
+
+struct ReentrantLockGuard<'a> {
+    lock: &'a ReentrantLock,
+    _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl Drop for ReentrantLockGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.lock.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.1 -= 1;
+        if state.1 == 0 {
+            state.0 = None;
+            self.lock.changed.notify_one();
+        }
+    }
+}
 
 pub struct ThreadAttachGuard {
     images: Vec<(LoadedImage, bool)>,
@@ -45,9 +112,7 @@ pub struct ThreadAttachGuard {
 
 impl ThreadAttachGuard {
     pub fn new() -> Self {
-        let _serial = THREAD_NOTIFICATION_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _serial = THREAD_NOTIFICATION_LOCK.lock();
         let images: Vec<_> = THREAD_IMAGES
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -64,12 +129,253 @@ impl ThreadAttachGuard {
 
 impl Drop for ThreadAttachGuard {
     fn drop(&mut self) {
-        let _serial = THREAD_NOTIFICATION_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _serial = THREAD_NOTIFICATION_LOCK.lock();
         for (image, quiet) in self.images.iter().rev() {
             unsafe { image.notify(DLL_THREAD_DETACH, !quiet, std::ptr::null_mut()) };
         }
+    }
+}
+
+fn ensure_thread_image(image: &LoadedImage) {
+    let mut images = THREAD_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+    if !images.iter().any(|entry| entry.image.base == image.base) {
+        images.push(ThreadImage {
+            image: image.clone(),
+            attached: false,
+            quiet: false,
+        });
+    }
+}
+
+fn register_tls_module(image: &LoadedImage) -> Result<()> {
+    let primary = !image.info.is_dll();
+    let has_tls = image.info.tls.is_some();
+    if !primary && !has_tls {
+        return Ok(());
+    }
+
+    let mut modules = TLS_MODULES.lock().unwrap_or_else(|e| e.into_inner());
+    if modules.iter().any(|module| module.image.base == image.base) {
+        return Ok(());
+    }
+    if primary && modules.iter().any(|module| module.primary) {
+        bail!("more than one primary image registered for static TLS");
+    }
+
+    let index = if primary {
+        0
+    } else {
+        modules.iter().map(|module| module.index).max().unwrap_or(0) + 1
+    };
+    if index >= TLS_ARRAY_CAPACITY {
+        bail!("PE static TLS index capacity ({TLS_ARRAY_CAPACITY}) exceeded");
+    }
+
+    if has_tls {
+        let directory_rva = image.info.tls.as_ref().unwrap().directory_rva as usize;
+        if directory_rva
+            .checked_add(40)
+            .is_none_or(|end| end > image.size)
+        {
+            bail!("TLS directory lies outside mapped image at {directory_rva:#x}");
+        }
+        let directory = (image.base + directory_rva) as *const u64;
+        // AddressOfIndex is the relocated VA of the module's `_tls_index`.
+        let index_address = unsafe { directory.add(2).read_unaligned() as usize };
+        let image_end = image
+            .base
+            .checked_add(image.size)
+            .context("image range overflow")?;
+        if index_address < image.base
+            || index_address
+                .checked_add(std::mem::size_of::<u32>())
+                .is_none_or(|end| end > image_end)
+        {
+            bail!("TLS AddressOfIndex lies outside mapped image at {index_address:#x}");
+        }
+        // SAFETY: AddressOfIndex was validated to point to a writable index
+        // inside this freshly mapped image.
+        unsafe { (index_address as *mut u32).write_unaligned(index as u32) };
+    }
+
+    modules.push(TlsModule {
+        image: image.clone(),
+        index,
+        primary,
+    });
+    Ok(())
+}
+
+fn unregister_tls_module(base: usize) {
+    let removed = {
+        let mut modules = TLS_MODULES.lock().unwrap_or_else(|e| e.into_inner());
+        modules
+            .iter()
+            .position(|module| module.image.base == base)
+            .map(|index| modules.remove(index))
+    };
+    if let Some(module) = removed {
+        CURRENT_TEB.with(|current| {
+            let teb = current.get();
+            if teb != 0 {
+                // SAFETY: CURRENT_TEB is set only to this thread's mapped TEB.
+                unsafe {
+                    let tls_array = *((teb + 0x58) as *const *mut usize);
+                    if module.index < TLS_ARRAY_CAPACITY {
+                        *tls_array.add(module.index) = 0;
+                    }
+                }
+            }
+        });
+    }
+}
+
+unsafe fn initialize_tls_modules(teb: *mut u8) -> Result<()> {
+    let tls_array = unsafe { *(teb.add(0x58) as *mut *mut usize) };
+    if tls_array.is_null() {
+        bail!("TEB has no thread-local storage array");
+    }
+    let modules = TLS_MODULES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    for module in modules {
+        let Some(tls) = &module.image.info.tls else {
+            continue;
+        };
+        if module.index >= TLS_ARRAY_CAPACITY {
+            bail!(
+                "registered PE TLS index {} exceeds array capacity",
+                module.index
+            );
+        }
+        let slot = unsafe { tls_array.add(module.index) };
+        if unsafe { slot.read() } != 0 {
+            continue;
+        }
+
+        let directory_rva = tls.directory_rva as usize;
+        if directory_rva
+            .checked_add(40)
+            .is_none_or(|end| end > module.image.size)
+        {
+            bail!("TLS directory lies outside mapped image at {directory_rva:#x}");
+        }
+        let directory = (module.image.base + directory_rva) as *const u64;
+        let start = unsafe { directory.read_unaligned() as usize };
+        let end = unsafe { directory.add(1).read_unaligned() as usize };
+        let zero_fill =
+            unsafe { *((module.image.base + directory_rva + 32) as *const u32) as usize };
+        if end < start {
+            bail!(
+                "TLS template end precedes its start for {:#x}",
+                module.image.base
+            );
+        }
+        let raw_len = end - start;
+        let total_len = raw_len
+            .checked_add(zero_fill)
+            .context("TLS template size overflow")?
+            .max(0x2000);
+        let image_end = module
+            .image
+            .base
+            .checked_add(module.image.size)
+            .context("image range overflow")?;
+        if raw_len > 0
+            && (start < module.image.base
+                || start.checked_add(raw_len).is_none_or(|end| end > image_end))
+        {
+            bail!("TLS template lies outside mapped image at {start:#x}");
+        }
+        let block = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                total_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if block == libc::MAP_FAILED || block.is_null() {
+            return Err(std::io::Error::last_os_error()).context("allocating PE TLS block");
+        }
+        if raw_len > 0 {
+            unsafe {
+                std::ptr::copy_nonoverlapping(start as *const u8, block.cast(), raw_len);
+            }
+        }
+        if module.image.base == SCARLETT_IMAGE_BASE && total_len >= 0x13b0 {
+            let bytes = unsafe { std::slice::from_raw_parts_mut(block.cast::<u8>(), total_len) };
+            LoadedImage::initialize_title_tls_block(bytes, module.image.base);
+        }
+        unsafe { slot.write(block as usize) };
+    }
+    Ok(())
+}
+
+fn initialize_current_thread_tls() -> Result<()> {
+    let teb = CURRENT_TEB.with(Cell::get);
+    if teb == 0 {
+        return Ok(());
+    }
+    // SAFETY: CURRENT_TEB is set only by `try_init_thread_teb` on this thread.
+    unsafe { initialize_tls_modules(teb as *mut u8) }
+}
+
+fn set_thread_image_attached(base: usize, attached: bool) {
+    if let Some(entry) = THREAD_IMAGES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter_mut()
+        .find(|entry| entry.image.base == base)
+    {
+        entry.attached = attached;
+    }
+    if attached {
+        static REGISTER_PROCESS_DETACH: Once = Once::new();
+        REGISTER_PROCESS_DETACH.call_once(|| {
+            // SAFETY: the callback has C ABI and remains available for process lifetime.
+            if unsafe { atexit(detach_attached_images) } != 0 {
+                tracing::error!("failed to register PE DLL process-detach callbacks");
+            }
+        });
+    }
+}
+
+unsafe extern "C" {
+    fn atexit(callback: extern "C" fn()) -> i32;
+}
+
+extern "C" fn detach_attached_images() {
+    let _serial = THREAD_NOTIFICATION_LOCK.lock();
+    let attached: Vec<_> = {
+        let mut images = THREAD_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+        images
+            .iter_mut()
+            .rev()
+            .filter_map(|entry| {
+                if entry.attached {
+                    entry.attached = false;
+                    Some(entry.image.clone())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+    let (dlls, exes): (Vec<_>, Vec<_>) =
+        attached.into_iter().partition(|image| image.info.is_dll());
+    for image in dlls.iter().chain(&exes) {
+        // SAFETY: all imports were bound before attach; process exit is notifying initialized images.
+        unsafe {
+            image.notify(
+                DLL_PROCESS_DETACH,
+                true,
+                std::ptr::without_provenance_mut(1),
+            )
+        };
     }
 }
 
@@ -195,6 +501,19 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         }
     }
 
+    let loaded = LoadedImage {
+        base,
+        size,
+        path,
+        info: prepared.info.clone(),
+    };
+    if let Err(error) = register_tls_module(&loaded) {
+        // SAFETY: the image has not escaped to a caller.
+        unsafe { libc::munmap(base as *mut c_void, size) };
+        return Err(error)
+            .with_context(|| format!("registering TLS for {}", loaded.path.display()));
+    }
+
     for sec in &prepared.info.sections {
         let span = (sec.virtual_size.max(sec.file_size) as usize).max(1);
         let page_start = (base + sec.rva as usize) & !4095;
@@ -211,12 +530,7 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     }
 
     unsafe { crate::resolution::apply_asked(base, size) };
-    Ok(LoadedImage {
-        base,
-        size,
-        path,
-        info: prepared.info.clone(),
-    })
+    Ok(loaded)
 }
 
 pub fn load_title_dlls(
@@ -328,11 +642,16 @@ impl LoadedImage {
             return;
         }
         block[4..8].copy_from_slice(&0x8000_0000u32.to_ne_bytes());
-        block[0x13a8..0x13b0]
-            .copy_from_slice(&(image_base + SCARLETT_TLS_ALLOCATOR).to_ne_bytes());
+        block[0x13a8..0x13b0].copy_from_slice(&(image_base + SCARLETT_TLS_ALLOCATOR).to_ne_bytes());
     }
 
     pub fn init_thread_teb(image_base: usize) {
+        if let Err(error) = Self::try_init_thread_teb(image_base) {
+            tracing::error!(image_base = format_args!("{image_base:#x}"), %error, "initializing title thread TLS failed");
+        }
+    }
+
+    fn try_init_thread_teb(image_base: usize) -> Result<()> {
         if image_base == SCARLETT_IMAGE_BASE {
             unsafe {
                 let pool0 = *((image_base + 0xaad45b8) as *const usize);
@@ -381,11 +700,10 @@ impl LoadedImage {
                 libc::sigaltstack(&ss, std::ptr::null_mut());
             }
         }
-        let teb_size = 0x3000usize;
         let mem = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
-                teb_size,
+                TEB_SIZE,
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
                 -1,
@@ -393,7 +711,7 @@ impl LoadedImage {
             )
         };
         if mem == libc::MAP_FAILED || mem.is_null() {
-            return;
+            return Err(std::io::Error::last_os_error()).context("allocating title TEB");
         }
         unsafe {
             let teb = mem as *mut u8;
@@ -416,45 +734,20 @@ impl LoadedImage {
             *(teb.add(0x30) as *mut usize) = teb as usize;
             // RAGE's recursive locks lazily assign a unique ID when this slot is -1.
             *(teb.add(0x1454) as *mut u32) = u32::MAX;
-            let tls_array = teb.add(0x1000);
+            let tls_array = teb.add(TLS_ARRAY_OFFSET);
             *(teb.add(0x58) as *mut usize) = tls_array as usize;
-            if image_base > 0x100000 {
-                let pe_off = *((image_base + 0x3c) as *const u32) as usize;
-                let tls_dir_rva =
-                    *((image_base + pe_off + 24 + 112 + 9 * 8) as *const u32) as usize;
-                if tls_dir_rva != 0 {
-                    let dir = (image_base + tls_dir_rva) as *const u64;
-                    let start_va = *dir as usize;
-                    let end_va = *dir.add(1) as usize;
-                    let zero_fill = *((image_base + tls_dir_rva + 32) as *const u32) as usize;
-                    let raw_len = end_va.saturating_sub(start_va);
-                    let total_len = (raw_len + zero_fill).max(0x2000);
-                    let tls_block = libc::mmap(
-                        std::ptr::null_mut(),
-                        total_len,
-                        libc::PROT_READ | libc::PROT_WRITE,
-                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                        -1,
-                        0,
-                    ) as *mut u8;
-                    if !tls_block.is_null() && tls_block != libc::MAP_FAILED as *mut u8 {
-                        if raw_len > 0 && start_va > 0x100000 {
-                            std::ptr::copy_nonoverlapping(
-                                start_va as *const u8,
-                                tls_block,
-                                raw_len,
-                            );
-                        }
-                        *(tls_array as *mut usize) = tls_block as usize;
-                        if image_base == SCARLETT_IMAGE_BASE && total_len >= 0x13b0 {
-                            let block = std::slice::from_raw_parts_mut(tls_block, total_len);
-                            Self::initialize_title_tls_block(block, image_base);
-                        }
-                    }
-                }
+            Self::initialize_tls_modules(teb)?;
+            if libc::syscall(libc::SYS_arch_prctl, 0x1001usize, teb as usize) != 0 {
+                return Err(std::io::Error::last_os_error()).context("setting title GS base");
             }
-            libc::syscall(libc::SYS_arch_prctl, 0x1001usize, teb as usize);
+            CURRENT_TEB.with(|current| current.set(teb as usize));
         }
+        Ok(())
+    }
+
+    fn initialize_tls_modules(teb: *mut u8) -> Result<()> {
+        // SAFETY: this is the mapped TEB built by `try_init_thread_teb`.
+        unsafe { initialize_tls_modules(teb) }
     }
 
     pub fn base(&self) -> usize {
@@ -566,13 +859,32 @@ impl LoadedImage {
     }
 
     pub unsafe fn attach(&self) -> Result<()> {
+        let _serial = THREAD_NOTIFICATION_LOCK.lock();
+        unsafe { self.attach_locked() }
+    }
+
+    unsafe fn attach_locked(&self) -> Result<()> {
+        register_tls_module(self)?;
+        initialize_current_thread_tls()?;
+        ensure_thread_image(self);
+        if THREAD_IMAGES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|entry| entry.image.base == self.base && entry.attached)
+        {
+            return Ok(());
+        }
         if unsafe { self.notify(DLL_PROCESS_ATTACH, true, std::ptr::null_mut()) } == Some(0) {
             bail!("DllMain returned FALSE");
         }
+        set_thread_image_attached(self.base, true);
         Ok(())
     }
 
     pub unsafe fn detach(&self) {
+        let _serial = THREAD_NOTIFICATION_LOCK.lock();
+        set_thread_image_attached(self.base, false);
         unsafe { self.notify(DLL_PROCESS_DETACH, true, std::ptr::null_mut()) };
     }
 
@@ -602,15 +914,15 @@ impl LoadedImage {
         self: Arc<Self>,
         dlls: Vec<(String, LoadedImage)>,
     ) -> Result<std::thread::JoinHandle<Result<u32>>> {
+        let dlls = crate::order_title_dlls(dlls);
+        register_tls_module(self.as_ref())?;
         let stack = (self.info.stack_reserve as usize).max(32 << 20);
         std::thread::Builder::new()
             .name("title-main".into())
             .stack_size(stack)
             .spawn(move || {
-                Self::init_thread_teb(self.base);
-                let _serial = THREAD_NOTIFICATION_LOCK
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                Self::try_init_thread_teb(self.base).context("initializing title thread TEB")?;
+                let _serial = THREAD_NOTIFICATION_LOCK.lock();
                 {
                     let mut images = THREAD_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
                     images.clear();
@@ -626,25 +938,13 @@ impl LoadedImage {
                     });
                 }
                 for (name, dll) in &dlls {
-                    unsafe { dll.attach() }.with_context(|| format!("attaching {name}"))?;
-                    if let Some(image) = THREAD_IMAGES
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .iter_mut()
-                        .find(|entry| entry.image.base == dll.base)
-                    {
-                        image.attached = true;
-                    }
+                    // SAFETY: this batch holds the notification lock and all
+                    // imports were bound before `spawn_main` was called.
+                    unsafe { dll.attach_locked() }.with_context(|| format!("attaching {name}"))?;
                 }
+                ensure_thread_image(&self);
                 unsafe { self.run_tls_callbacks(DLL_PROCESS_ATTACH) };
-                if let Some(image) = THREAD_IMAGES
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .iter_mut()
-                    .find(|entry| entry.image.base == self.base)
-                {
-                    image.attached = true;
-                }
+                set_thread_image_attached(self.base, true);
                 drop(_serial);
                 // The CRT entrypoint consumes `.CRT$XCA`..`.CRT$XCZ` via
                 // `_initterm`; the loader runs TLS callbacks above, not those
@@ -655,10 +955,12 @@ impl LoadedImage {
     }
 
     pub unsafe fn unload(self) {
+        let _serial = THREAD_NOTIFICATION_LOCK.lock();
         THREAD_IMAGES
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|entry| entry.image.base != self.base);
+        unregister_tls_module(self.base);
         unsafe { libc::munmap(self.base as *mut c_void, self.size) };
     }
 }
@@ -666,10 +968,527 @@ impl LoadedImage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use victory_pe::TlsInfo;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use victory_pe::{ExportInfo, ImportEntry, ImportModule, ImportSymbol, TlsInfo};
 
     static STARTUP_ORDER: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
     static THREAD_NOTIFICATION_ORDER: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    static ATTACH_ORDER: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    static ATTACH_IAT_SEEN: AtomicUsize = AtomicUsize::new(0);
+    static ATTACH_INITIALIZED: AtomicBool = AtomicBool::new(false);
+    static DEPENDENCY_CRT_BASE: AtomicUsize = AtomicUsize::new(0);
+    static DEPENDENCY_APP_BASE: AtomicUsize = AtomicUsize::new(0);
+    static DEPENDENCY_CRT_INITIALIZED: AtomicBool = AtomicBool::new(false);
+    static DEPENDENCY_APP_SAW_CRT: AtomicBool = AtomicBool::new(false);
+    static DEPENDENCY_EVENTS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+    extern "win64" fn attach_tls_callback(base: *mut c_void, reason: u32, _: *mut c_void) {
+        let import = unsafe { *((base as *const u64).add(0x300 / 8)) } as usize;
+        ATTACH_IAT_SEEN.store(import, Ordering::SeqCst);
+        ATTACH_ORDER.lock().unwrap().push(match reason {
+            DLL_PROCESS_ATTACH => "TLS callback",
+            DLL_THREAD_ATTACH => "TLS thread attach",
+            DLL_THREAD_DETACH => "TLS thread detach",
+            _ => "TLS detach",
+        });
+    }
+
+    extern "win64" fn attach_dll_entry(
+        base: *mut c_void,
+        reason: u32,
+        reserved: *mut c_void,
+    ) -> i32 {
+        let import = unsafe { *((base as *const u64).add(0x300 / 8)) } as usize;
+        ATTACH_IAT_SEEN.store(import, Ordering::SeqCst);
+        ATTACH_INITIALIZED.store(import != 0, Ordering::SeqCst);
+        ATTACH_ORDER.lock().unwrap().push(match reason {
+            DLL_PROCESS_ATTACH => "DllMain",
+            DLL_THREAD_ATTACH => "DllMain thread attach",
+            DLL_THREAD_DETACH => "DllMain thread detach",
+            _ => "DllMain detach",
+        });
+        if reserved.is_null() { 1 } else { 0 }
+    }
+
+    extern "win64" fn attached_export() -> u32 {
+        if ATTACH_INITIALIZED.load(Ordering::SeqCst) {
+            42
+        } else {
+            0
+        }
+    }
+
+    struct AttachResolver(usize);
+
+    impl ImportResolver for AttachResolver {
+        fn resolve(&self, _: &str, _: &ImportSymbol) -> Resolution {
+            Resolution::Found {
+                address: self.0,
+                provenance: Provenance::Hle,
+            }
+        }
+    }
+
+    fn write_jump_stub(base: *mut u8, rva: usize, target: usize) {
+        let mut stub = [0u8; 12];
+        stub[0..2].copy_from_slice(&[0x48, 0xb8]); // mov rax, imm64
+        stub[2..10].copy_from_slice(&(target as u64).to_le_bytes());
+        stub[10..12].copy_from_slice(&[0xff, 0xe0]); // jmp rax
+        unsafe {
+            std::ptr::copy_nonoverlapping(stub.as_ptr(), base.add(rva), stub.len());
+        }
+    }
+
+    fn write_tls_directory(
+        base: *mut u8,
+        directory_rva: usize,
+        index_rva: usize,
+        raw_rva: usize,
+        raw_template: &[u8],
+        zero_fill: u32,
+    ) {
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                raw_template.as_ptr(),
+                base.add(raw_rva),
+                raw_template.len(),
+            );
+            (base.add(index_rva) as *mut u32).write_unaligned(u32::MAX);
+            let directory = base.add(directory_rva) as *mut u64;
+            directory.write_unaligned(base.add(raw_rva) as u64);
+            directory
+                .add(1)
+                .write_unaligned(base.add(raw_rva + raw_template.len()) as u64);
+            directory.add(2).write_unaligned(base.add(index_rva) as u64);
+            directory.add(3).write_unaligned(0);
+            (base.add(directory_rva + 32) as *mut u32).write_unaligned(zero_fill);
+        }
+    }
+
+    extern "win64" fn dependency_tls_callback(base: *mut c_void, reason: u32, _: *mut c_void) {
+        if reason != DLL_PROCESS_ATTACH {
+            return;
+        }
+        let event = if base as usize == DEPENDENCY_CRT_BASE.load(Ordering::SeqCst) {
+            "crt TLS"
+        } else {
+            "app TLS"
+        };
+        DEPENDENCY_EVENTS.lock().unwrap().push(event);
+    }
+
+    extern "win64" fn dependency_dll_entry(
+        base: *mut c_void,
+        reason: u32,
+        reserved: *mut c_void,
+    ) -> i32 {
+        if reason != DLL_PROCESS_ATTACH || !reserved.is_null() {
+            return 1;
+        }
+        if base as usize == DEPENDENCY_CRT_BASE.load(Ordering::SeqCst) {
+            DEPENDENCY_CRT_INITIALIZED.store(true, Ordering::SeqCst);
+            DEPENDENCY_EVENTS.lock().unwrap().push("crt DllMain");
+        } else if base as usize == DEPENDENCY_APP_BASE.load(Ordering::SeqCst) {
+            DEPENDENCY_APP_SAW_CRT.store(
+                DEPENDENCY_CRT_INITIALIZED.load(Ordering::SeqCst),
+                Ordering::SeqCst,
+            );
+            DEPENDENCY_EVENTS.lock().unwrap().push("app DllMain");
+        }
+        1
+    }
+
+    fn synthetic_dependency_dll(imports: Vec<ImportModule>) -> LoadedImage {
+        let size = 0x4000;
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(base, libc::MAP_FAILED);
+        let base = base.cast::<u8>();
+        write_tls_directory(base, 0x400, 0x500, 0x600, &[0xA1, 0xA2, 0xA3, 0xA4], 4);
+        write_jump_stub(base, 0x2100, dependency_tls_callback as *const () as usize);
+        write_jump_stub(base, 0x2120, dependency_dll_entry as *const () as usize);
+        LoadedImage {
+            base: base as usize,
+            size,
+            path: PathBuf::new(),
+            info: ImageInfo {
+                machine: victory_pe::MACHINE_AMD64,
+                characteristics: victory_pe::layout::file_flags::DLL as u16,
+                timestamp: 0,
+                subsystem: 0,
+                dll_characteristics: 0,
+                image_base: base as u64,
+                size_of_image: size as u32,
+                entry_rva: 0x2120,
+                stack_reserve: 0,
+                stack_commit: 0,
+                sections: Vec::new(),
+                imports,
+                delay_imports: Vec::new(),
+                exports: Vec::new(),
+                tls: Some(TlsInfo {
+                    directory_rva: 0x400,
+                    callbacks_va: 0,
+                    callback_rvas: vec![0x2100],
+                }),
+                has_relocations: false,
+                has_exception_table: false,
+                has_load_config: false,
+                codeview: None,
+            },
+        }
+    }
+
+    fn synthetic_tls_image(
+        is_dll: bool,
+        template: &[u8],
+        imports: Vec<ImportModule>,
+    ) -> LoadedImage {
+        let size = 0x4000;
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(base, libc::MAP_FAILED);
+        let base = base.cast::<u8>();
+        write_tls_directory(base, 0x400, 0x500, 0x600, template, 8);
+        LoadedImage {
+            base: base as usize,
+            size,
+            path: PathBuf::new(),
+            info: ImageInfo {
+                machine: victory_pe::MACHINE_AMD64,
+                characteristics: if is_dll {
+                    victory_pe::layout::file_flags::DLL as u16
+                } else {
+                    0
+                },
+                timestamp: 0,
+                subsystem: 0,
+                dll_characteristics: 0,
+                image_base: base as u64,
+                size_of_image: size as u32,
+                entry_rva: 0,
+                stack_reserve: 0,
+                stack_commit: 0,
+                sections: Vec::new(),
+                imports,
+                delay_imports: Vec::new(),
+                exports: Vec::new(),
+                tls: Some(TlsInfo {
+                    directory_rva: 0x400,
+                    callbacks_va: 0,
+                    callback_rvas: Vec::new(),
+                }),
+                has_relocations: false,
+                has_exception_table: false,
+                has_load_config: false,
+                codeview: None,
+            },
+        }
+    }
+
+    #[test]
+    fn static_tls_indices_and_blocks_are_per_image_and_per_thread() {
+        let _serial = THREAD_NOTIFICATION_LOCK.lock();
+        let main = synthetic_tls_image(false, &[0x11, 0x22, 0x33, 0x44], Vec::new());
+        let sidecar = synthetic_tls_image(true, &[0xAA, 0xBB, 0xCC, 0xDD], Vec::new());
+        register_tls_module(&main).unwrap();
+
+        assert_eq!(
+            unsafe { ((main.base + 0x500) as *const u32).read_unaligned() },
+            0
+        );
+
+        let mut previous_gs = 0usize;
+        assert_eq!(
+            unsafe {
+                libc::syscall(
+                    libc::SYS_arch_prctl,
+                    0x1004usize,
+                    &mut previous_gs as *mut usize,
+                )
+            },
+            0
+        );
+        LoadedImage::try_init_thread_teb(main.base).unwrap();
+        let main_teb = CURRENT_TEB.with(Cell::get);
+        assert_eq!(
+            unsafe {
+                let tls_array = *((main_teb + 0x58) as *const *const usize);
+                *tls_array.add(1)
+            },
+            0
+        );
+        unsafe { sidecar.attach() }.unwrap();
+        assert_eq!(
+            unsafe { ((sidecar.base + 0x500) as *const u32).read_unaligned() },
+            1
+        );
+        let main_tls = unsafe { read_tls_slots(main_teb) };
+
+        let main_base = main.base;
+        let secondary_tls = std::thread::spawn(move || {
+            let mut previous_gs = 0usize;
+            assert_eq!(
+                unsafe {
+                    libc::syscall(
+                        libc::SYS_arch_prctl,
+                        0x1004usize,
+                        &mut previous_gs as *mut usize,
+                    )
+                },
+                0
+            );
+            LoadedImage::try_init_thread_teb(main_base).unwrap();
+            let teb = CURRENT_TEB.with(Cell::get);
+            let slots = unsafe { read_tls_slots(teb) };
+            assert_eq!(
+                unsafe { libc::syscall(libc::SYS_arch_prctl, 0x1001usize, previous_gs) },
+                0
+            );
+            CURRENT_TEB.with(|current| current.set(0));
+            slots
+        })
+        .join()
+        .unwrap();
+
+        assert_eq!(main_tls.0, [0x11, 0x22, 0x33, 0x44]);
+        assert_eq!(main_tls.1, [0xAA, 0xBB, 0xCC, 0xDD]);
+        assert_eq!(secondary_tls.0, [0x11, 0x22, 0x33, 0x44]);
+        assert_eq!(secondary_tls.1, [0xAA, 0xBB, 0xCC, 0xDD]);
+        assert_ne!(main_tls.2, main_tls.3);
+        assert_ne!(secondary_tls.2, secondary_tls.3);
+        assert_ne!(main_tls.2, secondary_tls.2);
+        assert_ne!(main_tls.3, secondary_tls.3);
+        assert_eq!(
+            unsafe { libc::syscall(libc::SYS_arch_prctl, 0x1001usize, previous_gs) },
+            0
+        );
+        CURRENT_TEB.with(|current| current.set(0));
+
+        for tls_block in [main_tls.2, main_tls.3, secondary_tls.2, secondary_tls.3] {
+            unsafe { libc::munmap(tls_block as *mut c_void, 0x2000) };
+        }
+        unsafe { sidecar.detach() };
+        unsafe {
+            main.unload();
+            sidecar.unload();
+        }
+        unsafe { libc::munmap(main_teb as *mut c_void, TEB_SIZE) };
+        unsafe { libc::munmap(secondary_tls.4 as *mut c_void, TEB_SIZE) };
+    }
+
+    unsafe fn read_tls_slots(teb: usize) -> ([u8; 4], [u8; 4], usize, usize, usize) {
+        let tls_array = unsafe { *((teb + 0x58) as *const *const usize) };
+        let main_block = unsafe { *tls_array };
+        let sidecar_block = unsafe { *tls_array.add(1) };
+        let read = |block: usize| {
+            let bytes = unsafe { std::slice::from_raw_parts(block as *const u8, 4) };
+            [bytes[0], bytes[1], bytes[2], bytes[3]]
+        };
+        (
+            read(main_block),
+            read(sidecar_block),
+            main_block,
+            sidecar_block,
+            teb,
+        )
+    }
+
+    #[test]
+    fn dependency_dlls_attach_before_dependents_even_if_input_is_reversed() {
+        let _serial = THREAD_NOTIFICATION_LOCK.lock();
+        DEPENDENCY_EVENTS.lock().unwrap().clear();
+        DEPENDENCY_CRT_INITIALIZED.store(false, Ordering::SeqCst);
+        DEPENDENCY_APP_SAW_CRT.store(false, Ordering::SeqCst);
+
+        let crt = synthetic_dependency_dll(Vec::new());
+        DEPENDENCY_CRT_BASE.store(crt.base, Ordering::SeqCst);
+        let app = synthetic_dependency_dll(vec![ImportModule {
+            dll: "CRT_DLL.DLL".into(),
+            entries: Vec::new(),
+        }]);
+        DEPENDENCY_APP_BASE.store(app.base, Ordering::SeqCst);
+
+        let ordered = crate::order_title_dlls(vec![
+            ("app_dll.dll".into(), app),
+            ("crt_dll.dll".into(), crt),
+        ]);
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            ["crt_dll.dll", "app_dll.dll"]
+        );
+        for (_, dll) in &ordered {
+            unsafe { dll.attach() }.unwrap();
+        }
+
+        assert_eq!(
+            *DEPENDENCY_EVENTS.lock().unwrap(),
+            ["crt TLS", "crt DllMain", "app TLS", "app DllMain"]
+        );
+        assert!(DEPENDENCY_APP_SAW_CRT.load(Ordering::SeqCst));
+
+        for (_, dll) in ordered.into_iter().rev() {
+            unsafe {
+                dll.detach();
+                dll.unload();
+            }
+        }
+    }
+
+    #[test]
+    fn imports_are_bound_before_dll_attach_and_exports_run_after_it() {
+        let _serial = THREAD_NOTIFICATION_LOCK.lock();
+        let size = 0x4000;
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(base, libc::MAP_FAILED);
+        let base = base.cast::<u8>();
+        write_tls_directory(base, 0x400, 0x500, 0x600, &[0x31, 0x32, 0x33, 0x34], 0);
+        ATTACH_ORDER.lock().unwrap().clear();
+        ATTACH_IAT_SEEN.store(0, Ordering::SeqCst);
+        ATTACH_INITIALIZED.store(false, Ordering::SeqCst);
+
+        write_jump_stub(base, 0x2100, attach_tls_callback as *const () as usize);
+        write_jump_stub(base, 0x2120, attach_dll_entry as *const () as usize);
+        write_jump_stub(base, 0x2140, attached_export as *const () as usize);
+        let image = LoadedImage {
+            base: base as usize,
+            size,
+            path: PathBuf::new(),
+            info: ImageInfo {
+                machine: victory_pe::MACHINE_AMD64,
+                characteristics: victory_pe::layout::file_flags::DLL as u16,
+                timestamp: 0,
+                subsystem: 0,
+                dll_characteristics: 0,
+                image_base: base as u64,
+                size_of_image: size as u32,
+                entry_rva: 0x2120,
+                stack_reserve: 0,
+                stack_commit: 0,
+                sections: Vec::new(),
+                imports: vec![ImportModule {
+                    dll: "test-runtime.dll".into(),
+                    entries: vec![ImportEntry {
+                        symbol: ImportSymbol::Name {
+                            hint: 0,
+                            name: "test_import".into(),
+                        },
+                        iat_slot_rva: 0x300,
+                    }],
+                }],
+                delay_imports: Vec::new(),
+                exports: vec![ExportInfo {
+                    name: Some("test_export".into()),
+                    ordinal: 1,
+                    rva: Some(0x2140),
+                    forward: None,
+                }],
+                tls: Some(TlsInfo {
+                    directory_rva: 0x400,
+                    callbacks_va: 0,
+                    callback_rvas: vec![0x2100],
+                }),
+                has_relocations: false,
+                has_exception_table: false,
+                has_load_config: false,
+                codeview: None,
+            },
+        };
+        let resolved = attached_export as *const () as usize;
+        let resolver = AttachResolver(resolved);
+        image
+            .bind_imports(&resolver, UnimplementedPolicy::ReturnZero)
+            .unwrap();
+        assert_eq!(
+            unsafe { *((base as *const u64).add(0x300 / 8)) } as usize,
+            resolved
+        );
+        assert!(ATTACH_ORDER.lock().unwrap().is_empty());
+
+        unsafe { image.attach() }.unwrap();
+
+        assert_eq!(ATTACH_IAT_SEEN.load(Ordering::SeqCst), resolved);
+        assert_eq!(*ATTACH_ORDER.lock().unwrap(), ["TLS callback", "DllMain"]);
+        let export: extern "win64" fn() -> u32 =
+            unsafe { std::mem::transmute(image.export("test_export").unwrap()) };
+        assert_eq!(export(), 42);
+        {
+            let _thread_notifications = ThreadAttachGuard::new();
+        }
+        assert_eq!(
+            *ATTACH_ORDER.lock().unwrap(),
+            [
+                "TLS callback",
+                "DllMain",
+                "TLS thread attach",
+                "DllMain thread attach",
+                "TLS thread detach",
+                "DllMain thread detach"
+            ]
+        );
+        assert!(
+            THREAD_IMAGES
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|entry| entry.image.base == image.base && entry.attached)
+        );
+
+        unsafe { image.detach() };
+        assert_eq!(
+            *ATTACH_ORDER.lock().unwrap(),
+            [
+                "TLS callback",
+                "DllMain",
+                "TLS thread attach",
+                "DllMain thread attach",
+                "TLS thread detach",
+                "DllMain thread detach",
+                "TLS detach",
+                "DllMain detach"
+            ]
+        );
+        assert!(
+            !THREAD_IMAGES
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|entry| entry.image.base == image.base && entry.attached)
+        );
+        THREAD_IMAGES
+            .lock()
+            .unwrap()
+            .retain(|entry| entry.image.base != image.base);
+        unsafe { image.unload() };
+    }
 
     #[test]
     fn initializes_scarlett_tls_allocator_only_for_complete_title_tls_blocks() {
@@ -794,6 +1613,7 @@ mod tests {
 
     #[test]
     fn thread_notifications_bracket_the_thread_start_routine() {
+        let _serial = THREAD_NOTIFICATION_LOCK.lock();
         THREAD_NOTIFICATION_ORDER.lock().unwrap().clear();
         let callback = thread_tls_callback as *const () as usize;
         let entry = thread_dll_entry as *const () as usize;

@@ -590,7 +590,7 @@ mod tests {
         for value in table {
             blob.extend_from_slice(&value.to_le_bytes());
         }
-        for value in [0u32, 8, 4, 2, 0, 0] {
+        for value in [0u32, 8, 4, 2, 0] {
             blob.extend_from_slice(&value.to_le_bytes());
         }
 
@@ -616,6 +616,46 @@ mod tests {
                 register_space: 2,
                 offset: 0,
             }])
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn versioned_descriptor_tables_parse_consecutive_range1_entries() {
+        let mut blob = b"VRS0".to_vec();
+        for value in [2u32, 1, 0, 0] {
+            blob.extend_from_slice(&value.to_le_bytes());
+        }
+        let mut table = [0u32; 8];
+        table[0] = 0;
+        table[2] = 2;
+        blob.extend(table.into_iter().flat_map(u32::to_le_bytes));
+        for value in [0u32, 3, 4, 5, 0x10, 6, 2, 7, 8, 9, 0x20, 10] {
+            blob.extend_from_slice(&value.to_le_bytes());
+        }
+
+        let parsed = native::vulkan_info(&blob).expect("two versioned ranges parse");
+        let VulkanRootParameterKind::Table(ranges) = &parsed.parameters[0].kind else {
+            panic!("root parameter should be a descriptor table");
+        };
+        assert_eq!(
+            ranges,
+            &[
+                VulkanDescriptorRange {
+                    kind: 0,
+                    count: 3,
+                    base_register: 4,
+                    register_space: 5,
+                    offset: 6,
+                },
+                VulkanDescriptorRange {
+                    kind: 2,
+                    count: 7,
+                    base_register: 8,
+                    register_space: 9,
+                    offset: 10,
+                },
+            ]
         );
     }
 
@@ -658,6 +698,112 @@ mod tests {
         assert_eq!(
             pack_vulkan_constants(Some(&root_ref), &values).expect("packed root constants"),
             [0x1122_3344, 0x5566_7788, 0xaabb_ccdd]
+        );
+        drop(root_ref);
+        assert_eq!(object::release(root), 0);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn console_descriptor_range_kinds_are_accepted_when_packing_constants() {
+        let mut blob = b"VRS0".to_vec();
+        for value in [1u32, 2, 0, 0] {
+            blob.extend_from_slice(&value.to_le_bytes());
+        }
+        let mut table = [0u32; 8];
+        table[0] = 0;
+        table[2] = 1;
+        blob.extend(table.into_iter().flat_map(u32::to_le_bytes));
+        let range_kind_offset = blob.len();
+        for value in [247u32, 4, 0, 0, 0] {
+            blob.extend_from_slice(&value.to_le_bytes());
+        }
+        let mut constants = [0u32; 8];
+        constants[0] = 1;
+        constants[4] = 2;
+        blob.extend(constants.into_iter().flat_map(u32::to_le_bytes));
+
+        let parsed = native::vulkan_info(&blob).expect("console range kind is accepted");
+        let VulkanRootParameterKind::Table(ranges) = &parsed.parameters[0].kind else {
+            panic!("first root parameter should be a descriptor table");
+        };
+        assert_eq!(ranges[0].kind, 247);
+
+        let mut root = std::ptr::null();
+        assert_eq!(
+            create(
+                std::ptr::null(),
+                0,
+                blob.as_ptr(),
+                blob.len(),
+                &ROOT_SIGNATURE_IIDS[0],
+                &mut root,
+            ),
+            S_OK
+        );
+        let root_ref = RootRef::retain(root).expect("retained root signature");
+        let mut values = [[0u32; 64]; 32];
+        values[1][0] = 0x1234_5678;
+        values[1][1] = 0x9abc_def0;
+        assert_eq!(
+            pack_vulkan_constants(Some(&root_ref), &values).expect("packed root constants"),
+            [0x1234_5678, 0x9abc_def0]
+        );
+        drop(root_ref);
+        assert_eq!(object::release(root), 0);
+
+        let mut corrupt = blob;
+        corrupt[range_kind_offset..range_kind_offset + 4]
+            .copy_from_slice(&256u32.to_le_bytes());
+        assert!(native::vulkan_info(&corrupt).is_err());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unbounded_descriptor_ranges_saturate_and_pack_constants() {
+        let mut blob = b"VRS0".to_vec();
+        for value in [1u32, 2, 0, 0] {
+            blob.extend_from_slice(&value.to_le_bytes());
+        }
+        let mut table = [0u32; 8];
+        table[0] = 0;
+        table[2] = 1;
+        blob.extend(table.into_iter().flat_map(u32::to_le_bytes));
+        for value in [0u32, u32::MAX, 0, 0, 7] {
+            blob.extend_from_slice(&value.to_le_bytes());
+        }
+        let mut constants = [0u32; 8];
+        constants[0] = 1;
+        constants[4] = 2;
+        blob.extend(constants.into_iter().flat_map(u32::to_le_bytes));
+
+        let parsed = native::vulkan_info(&blob).expect("unbounded descriptor range is accepted");
+        let VulkanRootParameterKind::Table(ranges) = &parsed.parameters[0].kind else {
+            panic!("first root parameter should be a descriptor table");
+        };
+        assert_eq!(ranges[0].count, u32::MAX);
+        assert_eq!(ranges[0].offset, 7);
+
+        let mut root = std::ptr::null();
+        assert_eq!(
+            create(
+                std::ptr::null(),
+                0,
+                blob.as_ptr(),
+                blob.len(),
+                &ROOT_SIGNATURE_IIDS[0],
+                &mut root,
+            ),
+            S_OK
+        );
+        let root_ref = RootRef::retain(root).expect("retained root signature");
+        let mut values = [[0u32; 64]; 32];
+        values[1][0] = 0x1234_5678;
+        values[1][1] = 0x9abc_def0;
+        assert_eq!(
+            pack_vulkan_constants(Some(&root_ref), &values)
+                .expect("packing constants with an unbounded range"),
+            [0x1234_5678, 0x9abc_def0]
         );
         drop(root_ref);
         assert_eq!(object::release(root), 0);
@@ -991,7 +1137,7 @@ pub(super) mod native {
         let (pc, sc, rs) = (
             vd.desc.parameter_count as usize,
             vd.desc.sampler_count as usize,
-            if vd.version >= 2 { 32 } else { 24 },
+            if vd.version >= 2 { 24 } else { 20 },
         );
         if pc > 0 && !vd.desc.parameters.is_null() {
             for p in unsafe { std::slice::from_raw_parts(vd.desc.parameters.cast::<RP>(), pc) } {
@@ -1100,7 +1246,7 @@ pub(super) mod native {
             "root signature has too many static samplers"
         );
 
-        let range_stride = if version >= 2 { 32 } else { 24 };
+        let range_stride = if version >= 2 { 24 } else { 20 };
         let mut cursor = 20usize;
         let mut push_constant_dwords = 0u32;
         let mut parameters = Vec::with_capacity(parameter_count);
@@ -1162,16 +1308,12 @@ pub(super) mod native {
                             offset: effective_offset,
                         };
                         anyhow::ensure!(
-                            descriptor_range.kind <= 3,
+                            descriptor_range.kind <= 255,
                             "unsupported descriptor range kind {}",
                             descriptor_range.kind
                         );
                         let _range_flags = (version >= 2).then(|| field(flags_index));
-                        table_offset = effective_offset
-                            .checked_add(descriptor_range.count)
-                            .ok_or_else(|| {
-                                anyhow::anyhow!("root descriptor table size overflow")
-                            })?;
+                        table_offset = effective_offset.saturating_add(descriptor_range.count);
                         ranges.push(descriptor_range);
                         cursor = range_end;
                     }

@@ -47,6 +47,17 @@ fn has_spirv_opcode(words: &[u32], opcode: u16) -> bool {
     false
 }
 
+fn is_storage_image(kind: SpirvDescriptorKind) -> bool {
+    matches!(
+        kind,
+        SpirvDescriptorKind::StorageImage1d
+            | SpirvDescriptorKind::StorageImage2d
+            | SpirvDescriptorKind::StorageImage3d
+            | SpirvDescriptorKind::StorageImage1dArray
+            | SpirvDescriptorKind::StorageImage2dArray
+    )
+}
+
 impl VulkanContext {
     pub(crate) fn create_d3d12_sampler(&self, description: [u32; 13]) -> Result<vk::Sampler> {
         let [
@@ -163,7 +174,11 @@ impl VulkanContext {
                             | SpirvDescriptorKind::SampledImage3d
                             | SpirvDescriptorKind::SampledImageCube
                             | SpirvDescriptorKind::SampledImage2dArray
+                            | SpirvDescriptorKind::StorageImage1d
                             | SpirvDescriptorKind::StorageImage2d
+                            | SpirvDescriptorKind::StorageImage3d
+                            | SpirvDescriptorKind::StorageImage1dArray
+                            | SpirvDescriptorKind::StorageImage2dArray
                             | SpirvDescriptorKind::Sampler,
                         DescriptorValue::Image(_)
                     )
@@ -184,7 +199,11 @@ impl VulkanContext {
             | SpirvDescriptorKind::SampledImage3d
             | SpirvDescriptorKind::SampledImageCube
             | SpirvDescriptorKind::SampledImage2dArray => vk::DescriptorType::SAMPLED_IMAGE,
-            SpirvDescriptorKind::StorageImage2d => vk::DescriptorType::STORAGE_IMAGE,
+            SpirvDescriptorKind::StorageImage1d
+            | SpirvDescriptorKind::StorageImage2d
+            | SpirvDescriptorKind::StorageImage3d
+            | SpirvDescriptorKind::StorageImage1dArray
+            | SpirvDescriptorKind::StorageImage2dArray => vk::DescriptorType::STORAGE_IMAGE,
             SpirvDescriptorKind::Sampler => vk::DescriptorType::SAMPLER,
         };
         let types = [
@@ -308,7 +327,11 @@ impl VulkanContext {
                 | SpirvDescriptorKind::SampledImage3d
                 | SpirvDescriptorKind::SampledImageCube
                 | SpirvDescriptorKind::SampledImage2dArray => vk::DescriptorType::SAMPLED_IMAGE,
-                SpirvDescriptorKind::StorageImage2d => vk::DescriptorType::STORAGE_IMAGE,
+                SpirvDescriptorKind::StorageImage1d
+                | SpirvDescriptorKind::StorageImage2d
+                | SpirvDescriptorKind::StorageImage3d
+                | SpirvDescriptorKind::StorageImage1dArray
+                | SpirvDescriptorKind::StorageImage2dArray => vk::DescriptorType::STORAGE_IMAGE,
                 SpirvDescriptorKind::Sampler => vk::DescriptorType::SAMPLER,
             };
             let set_bindings = &mut bindings[descriptor.set as usize];
@@ -634,13 +657,17 @@ impl VulkanContext {
                 descriptor.kind,
                 SpirvDescriptorKind::UniformBuffer
                     | SpirvDescriptorKind::StorageBuffer
-                    | SpirvDescriptorKind::StorageImage2d
-            )),
+                    | SpirvDescriptorKind::SampledImage2d
+                    | SpirvDescriptorKind::SampledImage3d
+                    | SpirvDescriptorKind::SampledImageCube
+                    | SpirvDescriptorKind::SampledImage2dArray
+                    | SpirvDescriptorKind::Sampler
+            ) || is_storage_image(descriptor.kind)),
             "compute dispatch uses an unsupported descriptor type"
         );
         if descriptors
             .iter()
-            .any(|descriptor| descriptor.kind == SpirvDescriptorKind::StorageImage2d)
+            .any(|descriptor| is_storage_image(descriptor.kind))
         {
             anyhow::ensure!(
                 self.has_storage_image_write_without_format,
@@ -649,7 +676,7 @@ impl VulkanContext {
         }
         if descriptors
             .iter()
-            .any(|descriptor| descriptor.kind == SpirvDescriptorKind::StorageImage2d)
+            .any(|descriptor| is_storage_image(descriptor.kind))
             && has_spirv_opcode(spirv, 98)
         {
             anyhow::ensure!(
